@@ -26,9 +26,18 @@ KINDS = ("code", "text", "wiki")
 
 
 def _redact_url(url: str) -> str:
-    """URL без userinfo для печати: user:pass@host → host. Креды не попадают
-    в статус/списки/сообщения об ошибках; значение ключа живёт только в env."""
-    return re.sub(r"//[^/@]+@", "//", url)
+    """URL без userinfo для печати: в netloc отбрасывается всё до ПОСЛЕДНЕГО @
+    (пароль может содержать @, напр. user:pa@ss@host). Некорректный URL (ValueError
+    от urlsplit) не показываем целиком — только плейсхолдер: в нём могут быть креды,
+    которые парсер не смог выделить."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        netloc = (
+            parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
+        )
+        return parts._replace(netloc=netloc).geturl()
+    except ValueError:
+        return "<некорректный url>"
 
 
 EMBED_URL = os.environ.get(
@@ -218,11 +227,16 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
         raise SystemExit("Нужен id провайдера")
     if not url:
         raise SystemExit("Нужен url провайдера")
-    if urllib.parse.urlsplit(url).username is not None:
+    try:
+        netloc = urllib.parse.urlsplit(url).netloc
+        has_userinfo = "@" in netloc  # всё до последнего @ — userinfo (пароль с @)
+    except ValueError:
+        has_userinfo = True  # некорректный URL (битые скобки и т.п.) — тоже отклоняем
+    if has_userinfo:
         # сам url в ошибку не включаем: он и есть небезопасная часть
         raise SystemExit(
-            f"URL профиля '{pid}' не должен содержать креды в userinfo: "
-            "ключ задаётся через api_key_env"
+            f"URL профиля '{pid}' не должен содержать креды в userinfo "
+            "(и должен быть корректным): ключ задаётся через api_key_env"
         )
     p = {
         "id": pid,
@@ -433,9 +447,12 @@ def set_project_models(
             raise RuntimeError(str(e)) from e
         models = {**(cfg.get("models") or {}), **changes}
         for kind in changes:
-            provider_for(
+            resolved = provider_for(
                 {**cfg, "models": models}, kind
             )  # id/тип/битость → RuntimeError
+            if kind == "embed" and not changes[kind]:
+                # '' резолвится в дефолт вида: публикуем id, а не пустую строку
+                changes[kind] = models["embed"] = resolved["id"]
         reg = load_registry()
         entry = reg[cfg["id"]]
         entry["models"] = {**(entry.get("models") or {}), **changes}  # merge, не замена
@@ -443,55 +460,80 @@ def set_project_models(
         return entry
 
 
+def _drop_staging(staging: Path) -> None:
+    """Остатки staged-сборки: сам файл, его progress/lock, wal/shm. Ошибка удаления
+    не должна маскировать исходный сбой сборки."""
+    for p in staging.parent.glob(staging.name + "*"):
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
 def reindex_project(
     pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
 ) -> dict:
-    """Индекс для профиля embed строится на копии cfg; models.embed в реестр пишется
-    только после успешной сборки и сверки, что профиль (id+url+model+api_key_env)
-    и корень проекта не изменились во время неё. Явный профиль, дающий уже активную
-    БД, отклоняется («профиль уже активен; используйте index»): иначе update писал
-    бы прямо в активный индекс. embed=None — пересборка активного профиля без
-    переключения (эквивалент index). При ошибке проект остаётся на старом профиле,
-    старый файл индекса не удаляется. EmbedDown — наружу (main → rc 1); прочие
-    ошибки — RuntimeError (SystemExit только в CLI). progress при успехе
-    обогащается changed/gone/chunks — их печатает CLI."""
+    """Смена профиля эмбеддингов через staged-сборку: цель резолвится ОДИН раз
+    в начале, update получает этот объект и строит в <final>.building (cfg с
+    _db_override) — активная БД и активный профиль во время сборки не трогаются,
+    даже если активный провайдер недоступен. При успехе: сверка идентичности
+    профиля (id,url,model,api_key_env,timeout) и realpath(root) с пойманными
+    значениями → os.replace(staging, final) → запись models.embed в реестр.
+    embed=None — пересборка активного индекса без переключения (как index).
+    При ошибке staging удаляется, активный индекс и профиль не меняются.
+    EmbedDown — наружу (main → rc 1); прочие ошибки — RuntimeError (SystemExit
+    только в CLI). progress при успехе обогащается changed/gone/chunks (CLI)."""
     try:
         cfg = resolve_project(pid)
     except SystemExit as e:
         raise RuntimeError(str(e)) from e
-    ep = None
-    if embed is not None:
-        target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
-        ep = provider_for(target, "embed")  # id/тип/битость → RuntimeError до сборки
-        if db_path(target, ep) == db_path(cfg):
-            raise RuntimeError("профиль уже активен; используйте index")
-    else:
-        target = cfg
-    changed, gone, chunks = update(target, progress, log)
     if embed is None:
-        return_cfg = cfg
-    else:
+        changed, gone, chunks = update(cfg, progress, log)
+        if progress is not None:
+            progress.update(changed=changed, gone=gone, chunks=chunks)
+        return cfg
+
+    target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
+    ep = provider_for(target, "embed")  # резолв один раз: объект уходит в update
+    final = db_path(target, ep)  # только цель: активный провайдер не опрашивается
+    staging = Path(str(final) + ".building")
+    _drop_staging(staging)  # остатки упавшей прошлой сборки
+    captured_root = os.path.realpath(cfg["root"])
+    try:
+        changed, gone, chunks = update(
+            {**target, "_db_override": str(staging)}, progress, log, profile=ep
+        )
         with _registry_lock():
             prov = load_providers()
-            cur = prov.get(embed)
+            cur = prov.get(embed if embed else ep["id"])
+            if cur is None or any(
+                cur.get(k) != ep.get(k)
+                for k in ("id", "url", "model", "api_key_env", "timeout")
+            ):
+                raise RuntimeError("профиль изменился во время сборки; повторите")
             reg = load_registry()
             entry = reg.get(cfg["id"])
             if entry is None:
                 raise RuntimeError("проект удалён во время сборки; повторите")
-            if entry.get("root") != cfg["root"]:
+            if os.path.realpath(entry["root"]) != captured_root:
                 raise RuntimeError(
                     "корень проекта изменился во время сборки; повторите"
                 )
-            if cur is None or any(
-                cur.get(k) != ep.get(k) for k in ("id", "url", "model", "api_key_env")
-            ):
-                raise RuntimeError("профиль изменился во время сборки; повторите")
-            entry["models"] = {**(entry.get("models") or {}), "embed": embed}
+            try:
+                os.replace(staging, final)  # атомарная подмена до записи реестра
+            except OSError as e:
+                raise RuntimeError(f"не удалось подменить индекс: {e}") from e
+            # '' → id резолвленного профиля (обычно local-embed), не пустая строка
+            entry["models"] = {
+                **(entry.get("models") or {}),
+                "embed": embed if embed else ep["id"],
+            }
             save_registry(reg)
-            return_cfg = entry
+    except BaseException:
+        _drop_staging(staging)  # активный индекс не тронут: staging уходит целиком
+        raise
+    _drop_staging(staging)  # после replace: progress/lock/wal старого staging-пути
     if progress is not None:
         progress.update(changed=changed, gone=gone, chunks=chunks)
-    return return_cfg
+    return entry
 
 
 def _git_candidates(root: str) -> list[str] | None:
@@ -874,6 +916,10 @@ def db_path(cfg: dict, profile: dict | None = None) -> Path:
     # профиль эмбеддингов + его модель — смена профиля даёт новый индекс, старый остаётся.
     # profile — уже разрешённый профиль: писатель передаёт свой, чтобы ключ и запросы
     # не разъехались при параллельной правке cfg["models"].
+    if override := cfg.get("_db_override"):
+        # staged reindex: сборка в <final>.building — тем же путём живут БД, lock
+        # и прогресс-файл (db_for/_index_lock/progress_path идут через db_path)
+        return Path(override)
     ep = profile if profile is not None else provider_for(cfg, "embed")
     key = (
         os.path.realpath(cfg["root"])
@@ -1020,11 +1066,13 @@ def _read_progress(cfg: dict, profile: dict | None = None) -> dict:
 
 
 def update(
-    cfg: dict, progress: dict | None = None, log=lambda *a: None
+    cfg: dict, progress: dict | None = None, log=lambda *a: None, profile=None
 ) -> tuple[int, int, int]:
     # профиль один на весь update: ключ БД, lock, прогресс и запросы — один профиль,
-    # иначе параллельная правка cfg["models"] смешала бы модель векторов и ключа
-    ep = provider_for(cfg, "embed")
+    # иначе параллельная правка cfg["models"] смешала бы модель векторов и ключа.
+    # profile — уже разрешённый вызывающим (staged reindex): не перечитываем стор,
+    # чтобы сборка шла от пойманного в начале объекта, а не от изменившегося файла
+    ep = profile if profile is not None else provider_for(cfg, "embed")
     with _index_lock(
         cfg, ep
     ):  # сериализация: discovery → commit не переплетается с другим писателем

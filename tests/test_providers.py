@@ -494,6 +494,7 @@ def test_switch_after_success(tmp_path, monkeypatch, project):
     assert out["models"]["embed"] == "e2"
     assert ps.db_path(out) != old_db
     assert old_db.exists()  # старый индекс не удаляется
+    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
     assert ps.load_registry()["p"]["models"]["embed"] == "e2"
     assert prog["changed"] == 1 and prog["chunks"] >= 1  # итоги для CLI-сводки
 
@@ -515,6 +516,9 @@ def test_failed_reindex_keeps_profile(tmp_path, monkeypatch, project):
         ps.reindex_project("p", "bad")
     assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
     assert old_db.exists()  # старый индекс не тронут
+    # частичного target-индекса тоже нет: сборка шла в staging и удалена целиком
+    assert not ps.db_path({**project, "models": {"embed": "bad"}}).exists()
+    assert not list((tmp_path / "home").glob("*.building*"))
 
 
 def test_rerank_switch_no_reindex(tmp_path, monkeypatch, project):
@@ -560,24 +564,62 @@ def test_reindex_unknown_profile_keeps_registry(tmp_path, monkeypatch, project):
 # --- ревью Task 2: активный профиль, параллельность, идентичность, креды ---
 
 
-def test_reindex_same_profile_rejected(tmp_path, monkeypatch, project):
-    # reindex в уже активную БД писал бы прямо в активный индекс (удаления
-    # коммитятся до эмбеда) — запрещаем, обновлять нужно через index
+def test_reindex_active_profile_via_staging(tmp_path, monkeypatch, project):
+    # reindex в уже активный профиль обязан работать: сборка идёт в .building,
+    # затем атомарная подмена; остатки прошлой сборки убираются до и после
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
-    active_db = ps.db_path(project)  # собранный активный индекс
+    final = ps.db_path(project)
+    Path(str(final) + ".building").write_bytes(b"stale")  # мусор упавшей сборки
+    Path(project["root"], "b.md").write_text("новый файл текста", encoding="utf-8")
+    out = ps.reindex_project("p", "local-embed")
+    assert out["models"]["embed"] == "local-embed"
+    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
+    assert b"stale" not in final.read_bytes()  # подмена реально состоялась
+    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2
+
+
+def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project):
+    # сбой сборки в активный профиль: активный файл байт-в-байт цел, мусора нет
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    active = ps.db_path(project)
+    before = active.read_bytes()
+
+    def _down(*a, **k):
+        raise ps.EmbedDown(ps.EMBED_DOWN)
+
+    monkeypatch.setattr(ps, "embed", _down)
+    with pytest.raises(ps.EmbedDown):
+        ps.reindex_project("p", "local-embed")
+    assert active.read_bytes() == before  # активный индекс не тронут
+    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
+    assert "models" not in ps.load_registry()["p"]
+
+
+def test_reindex_works_while_active_provider_unavailable(
+    tmp_path, monkeypatch, project
+):
+    # раньше ключ активного индекса считался через model_id(active): мёртвый
+    # активный провайдер ронял reindex в ДРУГОЙ, вполне рабочий профиль
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    ps.add_provider("dead", "embed", "http://127.0.0.1:1/v1/embeddings")
+    ps.set_project_models("p", embed="dead")  # активный: мёртвый, без model
     ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
-    called = []
-    monkeypatch.setattr(ps, "update", lambda *a, **k: called.append(a))
-    with pytest.raises(RuntimeError, match="активен"):
-        ps.reindex_project("p", "local-embed")  # дефолтный профиль = активный
-    ps.set_project_models("p", embed="e2")  # переключение (без update) законно
-    with pytest.raises(RuntimeError, match="активен"):
-        ps.reindex_project("p", "e2")
-    assert called == []  # active DB не тронута: update не запускался вовсе
-    assert ps.load_registry()["p"]["models"]["embed"] == "e2"
-    assert active_db.exists()  # активный индекс цел
+
+    def model_id_down(profile=None):
+        if profile and profile.get("model"):
+            return profile["model"]
+        raise ps.EmbedDown(ps._embed_down(profile))  # без фейка: active недоступен
+
+    monkeypatch.setattr(ps, "model_id", model_id_down)
+    out = ps.reindex_project("p", "e2")  # не должен спотыкаться об активный
+    assert out["models"]["embed"] == "e2"
+    assert not list((tmp_path / "home").glob("*.building*"))
 
 
 def test_reindex_without_embed_refreshes_active(tmp_path, monkeypatch, project):
@@ -600,8 +642,8 @@ def test_reindex_aborts_if_profile_changed_during_build(tmp_path, monkeypatch, p
     ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
     real_update = ps.update
 
-    def update_then_edit(cfg, progress=None, log=lambda *a: None):
-        out = real_update(cfg, progress, log)
+    def update_then_edit(cfg, progress=None, log=lambda *a: None, profile=None):
+        out = real_update(cfg, progress, log, profile=profile)
         prov = ps.load_providers()  # конкурентная правка профиля во время сборки
         prov["e2"]["model"] = "other"
         ps.save_providers(prov)
@@ -619,8 +661,8 @@ def test_reindex_aborts_if_root_changed_during_build(tmp_path, monkeypatch, proj
     ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
     real_update = ps.update
 
-    def update_then_edit(cfg, progress=None, log=lambda *a: None):
-        out = real_update(cfg, progress, log)
+    def update_then_edit(cfg, progress=None, log=lambda *a: None, profile=None):
+        out = real_update(cfg, progress, log, profile=profile)
         reg = ps.load_registry()  # проект переехал во время сборки
         reg["p"]["root"] = str(tmp_path / "moved")
         ps.save_registry(reg)
@@ -678,3 +720,49 @@ def test_add_provider_rejects_url_credentials(tmp_path, monkeypatch):
             ]
         )
     assert "user:pass" not in str(e.value)
+
+
+def test_redact_url_at_in_password_and_malformed():
+    # пароль с сырым @: userinfo — всё до ПОСЛЕДНЕГО @
+    assert ps._redact_url("https://user:pa@ss@host/v1/x") == "https://host/v1/x"
+    assert ps._redact_url("https://user:pass@127.0.0.1:9/v1") == (
+        "https://127.0.0.1:9/v1"
+    )
+    assert ps._redact_url("http://127.0.0.1:9/v1") == "http://127.0.0.1:9/v1"
+    assert ps._redact_url("0") == "0"
+    # некорректный URL: не показываем сырым (в нём могут быть неотделённые креды)
+    assert ps._redact_url("http://[bad/v1") == "<некорректный url>"
+
+
+def test_add_provider_rejects_at_password_and_malformed(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    with pytest.raises(SystemExit, match="api_key_env"):
+        ps.add_provider("a1", "embed", "https://user:pa@ss@host/v1/embeddings")
+    with pytest.raises(SystemExit, match="api_key_env"):  # битые скобки — тоже отказ
+        ps.add_provider("a2", "embed", "http://[bad/v1/embeddings")
+    assert "a1" not in ps.load_providers() and "a2" not in ps.load_providers()
+    # через CLI: отказ без эхо самого url (в нём креды, которые парсер не разобрал)
+    with pytest.raises(SystemExit) as e:
+        ps.main(
+            [
+                "providers",
+                "add",
+                "a3",
+                "--type",
+                "embed",
+                "--url",
+                "https://user:pa@ss@host/v1/x",
+            ]
+        )
+    assert "pa@" not in str(e.value) and "ss@" not in str(e.value)
+
+
+def test_empty_embed_publishes_resolved_id(tmp_path, monkeypatch, project):
+    # '' резолвится в дефолтный профиль — в реестр попадает его id, не пустая строка
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    out = ps.set_project_models("p", embed="")
+    assert out["models"]["embed"] == "local-embed"
+    ps.reindex_project("p", "")
+    assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
+    assert not list((tmp_path / "home").glob("*.building*"))

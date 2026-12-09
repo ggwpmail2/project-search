@@ -406,6 +406,7 @@ def test_reindex_cli_failure_keeps_old_profile(
     monkeypatch.setattr(ps, "embed", _down)  # сборка нового индекса падает
     assert ps.main(["reindex", "p", "--embed", "bad"]) == 1
     assert "не отвечает" in capsys.readouterr().err
+    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
     reg = ps.load_registry()["p"]
     assert "models" not in reg  # профиль не переключился
     assert ps.provider_for(reg, "embed")["id"] == "local-embed"
