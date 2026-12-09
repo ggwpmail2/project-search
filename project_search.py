@@ -1,5 +1,6 @@
 """project-search: единый движок поиска по проектам (код, тексты, wiki)."""
 
+import contextlib
 import json
 import os
 import re
@@ -36,15 +37,32 @@ def cache_dir() -> Path:
     return p
 
 
+@contextlib.contextmanager
+def _registry_lock():
+    """Эксклюзивный lock на время чтения-изменения-записи реестра.
+    shortcut: msvcrt.LK_LOCK на Windows ждёт ~100 с и бросает OSError, а не висит."""
+    with (cache_dir() / "registry.lock").open("a", encoding="utf-8") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def load_registry() -> dict[str, dict]:
     f = cache_dir() / "registry.json"
     return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
 
 
 def save_registry(reg: dict[str, dict]) -> None:
-    (cache_dir() / "registry.json").write_text(
-        json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8"
-    )
+    f = cache_dir() / "registry.json"
+    tmp = f.parent / (f.name + ".tmp")
+    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, f)  # атомарно: прерванная запись не оставляет битый registry.json
 
 
 def default_config(pid: str, root: str, kinds: list[str]) -> dict:
@@ -62,13 +80,19 @@ def add_project(
     pid: str, root: str, kinds: list[str], config: dict | None = None
 ) -> dict:
     pid = pid or os.path.basename(os.path.realpath(root))
+    kinds = [k for k in KINDS if k in kinds]  # секции всегда в порядке KINDS
     cfg = config if config is not None else default_config(pid, root, kinds)
     cfg["id"] = pid
     cfg["root"] = os.path.realpath(root)
-    reg = load_registry()
-    reg[pid] = cfg
-    save_registry(reg)
+    with _registry_lock():
+        reg = load_registry()
+        reg[pid] = cfg
+        save_registry(reg)
     return cfg
+
+
+def _parts(path: str) -> tuple:
+    return Path(path).parts
 
 
 def resolve_project(
@@ -82,73 +106,70 @@ def resolve_project(
                 f"Проект '{pid}' не найден. Доступны: {', '.join(sorted(reg)) or '(нет)'}"
             )
         return reg[pid]
-    cwd = os.path.realpath(cwd or os.getcwd())
+    cwd_p = _parts(os.path.realpath(cwd or os.getcwd()))
+    # сравнение по компонентам: вложенные папки резолвятся, «project» и «project-other» различаются
     matches = [
-        p
-        for p in reg.values()
-        if cwd == p["root"] or cwd.startswith(p["root"].rstrip("/") + "/")
+        p for p in reg.values() if _parts(p["root"]) == cwd_p[: len(_parts(p["root"]))]
     ]
     if not matches:
         raise SystemExit(
             f"В текущей папке нет проекта. Доступны: {', '.join(sorted(reg)) or '(нет)'}"
         )
-    best = sorted(matches, key=lambda p: len(p["root"]), reverse=True)
-    if len(best) > 1 and len(best[0]["root"]) == len(best[1]["root"]):
+    matches.sort(key=lambda p: len(_parts(p["root"])), reverse=True)
+    if len(matches) > 1 and _parts(matches[0]["root"]) == _parts(matches[1]["root"]):
         raise SystemExit(
-            f"Неоднозначный проект для {cwd}: {', '.join(sorted(p['id'] for p in best))}"
+            f"Неоднозначный проект для {cwd_p}: {', '.join(sorted(p['id'] for p in matches))}"
         )
-    return best[0]
+    return matches[0]
 
 
-def _is_git(root: str) -> bool:
-    return (
-        subprocess.run(
-            ["git", "-C", root, "rev-parse", "--is-inside-work-tree"],
+def _git_candidates(root: str) -> list[str] | None:
+    """Файлы из git или None (нет git, ошибка git, work-tree корень != корень проекта)."""
+    try:
+        top = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--show-toplevel"],
             capture_output=True,
             text=True,
-        ).returncode
-        == 0
-    )
+        )
+        if top.returncode:
+            return None
+        out = subprocess.run(
+            ["git", "-C", root, "ls-files", "-z", "-co", "--exclude-standard"],
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):  # OSError: git не установлен
+        return None
+    if not top.stdout.strip() or os.path.realpath(top.stdout.strip()) != root:
+        return None
+    names = out.stdout.decode("utf-8", "surrogateescape").split("\0")
+    # -z: пути без кавычек; дедупликация на случай повтора (трекается + пересоздан)
+    return list(dict.fromkeys(n for n in names if n))
 
 
-def _walk(root: str, excludes: list[re.Pattern]) -> list[str]:
-    skip = re.compile(r"(^|/)\.[^/]*/")
+def _walk(root: str):
+    """Ход-обход: пропуск только dot-каталогов; kind-specific excludes — на маршрутизации файла."""
     for d, subdirs, names in os.walk(root):
         rel = os.path.relpath(d, root).replace(os.sep, "/")
         rel = "" if rel == "." else rel + "/"
-        subdirs[:] = [
-            s
-            for s in subdirs
-            if not s.startswith(".")
-            and not any(rx.search(rel + s + "/") for rx in excludes)
-        ]
-        for n in names:
-            yield rel + n
+        subdirs[:] = [s for s in subdirs if not s.startswith(".")]
+        yield from (rel + n for n in names)
 
 
 def list_files(cfg: dict) -> list[tuple[str, str]]:
     """Все файлы проекта как (relpath с «/», kind); вид — первый совпавший в порядке KINDS."""
     root = cfg["root"]
-    sections = [(k, cfg[k]) for k in KINDS if k in cfg]
-    excludes = [re.compile(sec["exclude"]) for _, sec in sections]
-    if _is_git(root):
-        candidates = subprocess.run(
-            ["git", "-C", root, "ls-files", "-co", "--exclude-standard"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.splitlines()
-    else:
-        candidates = _walk(root, excludes)
+    sections = [(k, cfg[k], re.compile(cfg[k]["exclude"])) for k in KINDS if k in cfg]
+    candidates = _git_candidates(root)
+    if candidates is None:
+        candidates = _walk(root)
     out = []
     for f in candidates:
         f = f.replace("\\", "/")
         p = os.path.join(root, f)
         size = None
-        for kind, sec in sections:
-            if not f.endswith(tuple(sec["exts"])):
-                continue
-            if re.search(sec["exclude"], f):
+        for kind, sec, rx in sections:
+            if not f.endswith(tuple(sec["exts"])) or rx.search(f):
                 continue
             if size is None:
                 if not os.path.isfile(p):
