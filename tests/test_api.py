@@ -2,6 +2,7 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -270,3 +271,17 @@ def test_api_reports_idle_indexing(project):
         srv.server_close()
     s = ps.stats(project)
     assert s["indexing"] == {"done": 0, "total": 0} and s["error"] is None
+
+
+def test_stale_progress_reported_idle(project):
+    # прерванный писатель оставил progress-файл с total>0: старше порога — не «активен»
+    ps.update(project)
+    p = ps.progress_path(project)
+    p.write_text(
+        json.dumps(
+            {"done": 3, "total": 10, "error": None, "updated": time.time() - 3600}
+        ),
+        encoding="utf-8",
+    )
+    s = ps.stats(project)
+    assert s["indexing"] == {"done": 0, "total": 0}

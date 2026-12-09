@@ -119,3 +119,38 @@ def test_search_unknown_project_exits(tmp_path, monkeypatch):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     with pytest.raises(SystemExit):
         ps.main(["search", "вопрос", "--project", "nope"])
+
+
+def test_status_missing_index_creates_no_files(
+    tmp_path, monkeypatch, capsys, fake_model
+):
+    # status открывает индекс только для чтения: без индекса не создаёт ни БД, ни lock
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+    home = tmp_path / "home"
+    before = sorted(p.name for p in home.iterdir())
+    assert ps.main(["status", "p"]) == 0
+    assert "индекс:" in capsys.readouterr().out
+    after = sorted(p.name for p in home.iterdir())
+    assert after == before  # status ничего не создал
+
+
+def test_index_failure_terminates_progress_line(tmp_path, monkeypatch, capsys):
+    # сбой после вывода прогресса: строка \r обязана завершиться переносом перед ошибкой
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+
+    def fake_update(cfg, progress=None, log=lambda *a: None):
+        log("1/1 файлов")  # прогресс напечатан, затем сбой
+        raise ps.EmbedDown(ps.EMBED_DOWN)
+
+    monkeypatch.setattr(ps, "update", fake_update)
+    assert ps.main(["index", "p"]) == 1
+    err = capsys.readouterr().err
+    assert "файлов\r\n" in err  # строка прогресса завершена переносом перед ошибкой

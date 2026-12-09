@@ -8,6 +8,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,9 @@ RERANK_N = 20  # сколько верхних hits гонять через ре
 RERANK_CHARS = 1500
 PER_SECTION = 2  # максимум hits на (файл, заголовок)
 SNIPPET = int(os.environ.get("PROJECT_SEARCH_SNIPPET", "1500"))
+STALE_PROGRESS = (
+    600  # секунд: прогресс-файл с total>0 старше порога считается простаивающим
+)
 RERANK_URL = os.environ.get(
     "PROJECT_SEARCH_RERANK_URL", "http://127.0.0.1:8087/v1/rerank"
 )
@@ -235,9 +239,15 @@ def _kind_section(kind: str, sec: dict) -> dict:
 
 
 def _escapes(root_real: str, p: str) -> bool:
-    """Реальный путь p уходит за realpath(root): симлинк/«..» за пределы корня."""
+    """Реальный путь p уходит за realpath(root): симлинк/«..» за пределы корня.
+    commonpath не спотыкается о хвостовой разделитель корня («/», «C:\\»).
+    shortcut: между проверкой и open() есть TOCTOU — локально, нужен атакующий, гоняющий
+    симлинк при индексации (upgrade: O_NOFOLLOW + fstat)."""
     rp = os.path.realpath(p)
-    return rp != root_real and not rp.startswith(root_real + os.sep)
+    try:
+        return os.path.commonpath([root_real, rp]) != os.path.commonpath([root_real])
+    except ValueError:  # разные диски / нет общего префикса — точно за пределами
+        return True
 
 
 def _walk(root: str):
@@ -278,9 +288,14 @@ def list_files(cfg: dict) -> list[tuple[str, str]]:
             if not f.endswith(tuple(sec["exts"])) or sec["rx"].search(f):
                 continue
             if size is None:
-                if not os.path.isfile(p):
+                try:
+                    st = os.stat(p)
+                except FileNotFoundError:  # исчез между обходом и stat — пропуск
                     break
-                size = os.path.getsize(p)
+                # PermissionError/прочий OSError уходит наверх и обрывает scan ДО удалений
+                if not stat.S_ISREG(st.st_mode):
+                    break
+                size = st.st_size
             if size > sec["max_file"]:
                 continue
             if not any(
@@ -487,7 +502,9 @@ def embed(texts, shrink=3):
         [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
         dtype=np.float32,
     )
-    norms = np.linalg.norm(v, axis=1)
+    # переполнение нормы (inf) ловим проверкой ниже; предупреждение numpy гасим errstate
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(v, axis=1)
     # норму проверяем ДО деления: нулевая, переполненная (inf) или денормальная норма
     # отвергается сразу — деление на них дало бы NaN/нулевой вектор или предупреждение
     if (
@@ -595,6 +612,14 @@ def drop_path(db, path: str) -> None:
     db.execute("delete from chunks where path=?", (path,))
 
 
+def _bump_generation(db) -> None:
+    """generation растёт в той же транзакции, что и commit файла: любой закоммиченный
+    сдвиг инвалидирует кэш матрицы (Index.matrix) даже при частичном update."""
+    row = db.execute("select v from meta where k='generation'").fetchone()
+    gen = int(row[0]) + 1 if row else 1
+    db.execute("insert or replace into meta values('generation', ?)", (str(gen),))
+
+
 def changes(cfg: dict, db) -> tuple[list[str], set[str], dict]:
     """(изменённые/новые, удалённые, path -> (kind, mtime)) по сравнению с таблицей files."""
     known = {p: (k, m) for p, k, m in db.execute("select path, kind, mtime from files")}
@@ -633,19 +658,21 @@ def _write_progress(cfg: dict, state: dict) -> None:
 
 
 def _read_progress(cfg: dict) -> dict:
-    """{done,total,error} из прогресс-файла; нет/битый файл — нули/None (без записи)."""
-    p = Path(str(db_path(cfg)) + ".progress.json")
+    """{done,total,error,updated} из прогресс-файла; нет/битый файл — нули/None."""
+    p = progress_path(cfg)
     try:
         if not p.exists():
-            return {"done": 0, "total": 0, "error": None}
+            return {"done": 0, "total": 0, "error": None, "updated": None}
         d = json.loads(p.read_text(encoding="utf-8"))
+        upd = d.get("updated")
         return {
             "done": int(d.get("done") or 0),
             "total": int(d.get("total") or 0),
             "error": d.get("error"),
+            "updated": upd if isinstance(upd, (int, float)) else None,
         }
     except (OSError, ValueError, TypeError):
-        return {"done": 0, "total": 0, "error": None}
+        return {"done": 0, "total": 0, "error": None, "updated": None}
 
 
 def update(
@@ -662,10 +689,12 @@ def update(
                 _write_progress(cfg, state)
 
         try:
+            pub()  # старт: фиксируем idle-состояние, затирая stale-файл прошлого писателя
             changed, gone, current = changes(cfg, db)  # сбой обхода бросает ДО удалений
             for f in gone:
                 drop_path(db, f)
                 db.execute("delete from files where path=?", (f,))
+                _bump_generation(db)
                 db.commit()  # per-file commit и для удалений
             state["total"] = len(changed)
             if progress is not None:
@@ -717,6 +746,7 @@ def update(
                     "insert or replace into files values(?,?,?)",
                     (f, kind, current[f][1]),
                 )
+                _bump_generation(db)  # с commit'ом файла: инвалидирует кэш матрицы
                 db.commit()
                 n += len(rows)
                 state["done"] = k
@@ -724,12 +754,7 @@ def update(
                     progress["done"] = k
                 pub()
                 log(f"{k}/{len(changed)} файлов")
-            # generation: растёт на каждый committed update — кэш матрицы валиден по нему
-            row = db.execute("select v from meta where k='generation'").fetchone()
-            gen = int(row[0]) + 1 if row else 1
-            db.execute(
-                "insert or replace into meta values('generation', ?)", (str(gen),)
-            )
+            # generation больше не растёт одним финальным bump — росла на каждый commit
             db.execute(
                 "insert or replace into meta values('updated', ?)", (str(time.time()),)
             )
@@ -739,7 +764,7 @@ def update(
             return len(changed), len(gone), n
         except BaseException as e:
             db.rollback()  # не дописывать половину файла при ошибке (embed/DB)
-            state["error"] = str(e)
+            state.update(done=0, total=0, error=str(e))  # не «активен навсегда»
             pub()
             raise
         finally:
@@ -994,7 +1019,12 @@ def stats(cfg: dict) -> dict:
             db.close()
         s["size_mb"] = round(os.path.getsize(p) / 2**20, 2)
         prog = _read_progress(cfg)  # прогресс/ошибка CLI-писателя из прогресс-файла
-        s["indexing"] = {"done": prog["done"], "total": prog["total"]}
+        done, total = prog["done"], prog["total"]
+        if total and prog["updated"] and time.time() - prog["updated"] > STALE_PROGRESS:
+            done = total = (
+                0  # прерванный писатель: active-файл старше порога простаивает
+            )
+        s["indexing"] = {"done": done, "total": total}
         s["error"] = prog["error"]
     except Exception as e:  # best-effort: один битый проект не роняет /api/projects
         s["error"] = str(e)
@@ -1126,48 +1156,51 @@ def make_server(port: int = 8765) -> ThreadingHTTPServer:
 
 
 def status(cfg: dict) -> None:
-    """Печатает состояние индекса и серверов. Сбой model lookup/открытия индекса
-    бросает EmbedDown в конце (main: сообщение, rc 1); падение ping при известной
-    модели — только строка «эмбеддинги», rc 0. Реранкер печатается всегда."""
+    """Печатает состояние индекса и серверов. Сбой model lookup (нельзя вычислить имя
+    индекса) бросает EmbedDown в конце (main: сообщение, rc 1); падение ping при известной
+    модели — только строка «эмбеддинги», rc 0. Реранкер печатается всегда.
+    Открывает индекс только для чтения (mode=ro): не создаёт cache_dir и БД."""
     down: EmbedDown | None = None
     db = None
     idx = files = kinds = when = stale = embs = "—"
     try:
-        db = db_for(cfg)  # db_path -> model_id(): без сервера индекс не открыть
-        files_n, chunks_n = db.execute(
-            "select (select count(*) from files), (select count(*) from chunks)"
-        ).fetchone()
-        upd = db.execute("select v from meta where k='updated'").fetchone()
-        kinds_rows = db.execute(
-            "select kind, count(distinct path), count(*) from chunks group by kind"
-        ).fetchall()
-        changed, gone, current = changes(cfg, db)
-        path = db_path(cfg)
-        idx = f"{path} ({os.path.getsize(path) / 2**20:.0f} МБ)"
-        files = f"{files_n} из {len(current)}, кусков {chunks_n}"
-        kinds = (
-            "; ".join(f"{k}: {f} файлов, {c} кусков" for k, f, c in kinds_rows) or "—"
-        )
-        when = (
-            time.strftime("%Y-%m-%d %H:%M", time.localtime(float(upd[0])))
-            if upd
-            else "никогда"
-        )
-        stale = f"изменённых {len(changed)}, удалённых {len(gone)}"
+        db = db_for(cfg, readonly=True)  # нет файла -> None, без mkdir
+    except EmbedDown as e:
+        embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+        down = e
+    if db is not None:
+        try:
+            files_n, chunks_n = db.execute(
+                "select (select count(*) from files), (select count(*) from chunks)"
+            ).fetchone()
+            upd = db.execute("select v from meta where k='updated'").fetchone()
+            kinds_rows = db.execute(
+                "select kind, count(distinct path), count(*) from chunks group by kind"
+            ).fetchall()
+            changed, gone, current = changes(cfg, db)
+            path = db_path(cfg)
+            idx = f"{path} ({os.path.getsize(path) / 2**20:.0f} МБ)"
+            files = f"{files_n} из {len(current)}, кусков {chunks_n}"
+            kinds = (
+                "; ".join(f"{k}: {f} файлов, {c} кусков" for k, f, c in kinds_rows)
+                or "—"
+            )
+            when = (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(float(upd[0])))
+                if upd
+                else "никогда"
+            )
+            stale = f"изменённых {len(changed)}, удалённых {len(gone)}"
+        finally:
+            db.close()
+    if down is None:  # модель известна: ping; недоступен -> строка, но rc 0
         try:
             embed(["ping"])
             embs = f"{EMBED_URL} ({model_id()}) — работает"
         except EmbedDown:
-            # индекс открыт, модель известна (кеш model_id): только ping недоступен
             embs = (
                 f"{EMBED_URL} ({model_id()}) — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
             )
-    except EmbedDown as e:
-        embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
-        down = e
-    finally:
-        if db is not None:
-            db.close()
     rr = (
         "отключён"
         if RERANK_URL in ("", "0")
@@ -1229,7 +1262,16 @@ def selftest() -> None:
                 fh.write("# Тема\n" + "слово " * 200)
             cfg = default_config("p", root, ["text"])
             update(cfg)
-            _, hits = Index(cfg).search("слово", kind="text")
+            idx = Index(cfg)
+            rows, _ = idx.matrix()
+            # FTS обязан дать буст поверх векторного базиса (вес > 1/(RRF_K+1)):
+            # иначе «слово» — чистый векторный hit, и удаление FTS прошло бы незамеченным.
+            # Один кусок (текст < TARGET) -> гарантированно первый rank и по вектору, и по bm25.
+            fused = idx._rrf("text", rows, list(range(len(rows))), "слово")
+            assert any(v > 1 / (RRF_K + 1) for v in fused.values()), (
+                "FTS-вклад отсутствует в RRF"
+            )
+            _, hits = idx.search("слово", kind="text")
             assert hits, "RRF/поиск не вернул hit"
     finally:
         globals()["embed"], globals()["model_id"] = old_embed, old_model
@@ -1301,6 +1343,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             selftest()
     except EmbedDown as e:
+        print(file=sys.stderr, flush=True)  # завершить строку прогресса перед ошибкой
         print(str(e), file=sys.stderr)
         return 1
     return 0

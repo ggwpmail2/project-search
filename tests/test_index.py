@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -287,3 +288,102 @@ def test_embed_rejects_tiny_norm(monkeypatch):
     )
     with pytest.raises(RuntimeError):
         ps.embed(["a"])
+
+
+def test_embed_infinite_norm_emits_no_warning(monkeypatch):
+    # [1e30, 0] переполняет норму в inf: отвергается, но БЕЗ numpy-предупреждения
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _Resp(
+            {"data": [{"index": 0, "embedding": [1e30, 0.0]}]}
+        ),
+    )
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)  # переполнение -> исключение
+        with pytest.raises(RuntimeError):
+            ps.embed(["a"])
+
+
+def test_escapes_bare_root_and_trailing_sep(tmp_path):
+    # root «/» или с хвостовым разделителем: раньше root+os.sep давал «//» и отсекал всё
+    assert ps._escapes("/", "/etc/hosts") is False
+    root = str(tmp_path) + os.sep
+    assert ps._escapes(root, os.path.join(root, "a.md")) is False
+    outside = str(tmp_path.parent / (tmp_path.name + "sib") / "a.md")
+    assert ps._escapes(root, outside) is True
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root игнорирует права доступа",
+)
+def test_unreadable_tracked_file_aborts_preserves_index(
+    tmp_path, monkeypatch, fake_model
+):
+    # PermissionError на stat (не FileNotFoundError) обязан обрывать scan ДО удалений,
+    # а не стирать файл из индекса: git-листинг отдаёт путь, но каталог недоступен.
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    sub = root / "sub"
+    sub.mkdir(parents=True)
+    (sub / "a.md").write_text("# Тема\n" + "текст " * 200, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+    ps.update(cfg)
+    db = ps.db_for(cfg)
+    assert db.execute("select count(*) from files").fetchone()[0] == 1
+    db.close()
+    sub.chmod(0)  # stat под недоступным каталогом -> PermissionError
+    monkeypatch.setattr(ps, "_git_candidates", lambda r: ["sub/a.md"])
+    try:
+        with pytest.raises(OSError):
+            ps.update(cfg)
+    finally:
+        sub.chmod(0o755)
+    db = ps.db_for(cfg)
+    assert db.execute("select count(*) from files").fetchone()[0] == 1  # не удалён
+    db.close()
+
+
+def test_partial_update_invalidates_matrix_cache(tmp_path, monkeypatch, fake_model):
+    # файл 1 коммитится, файл 2 падает: generation растёт на каждый commit,
+    # поэтому кэш матрицы существующего Index видит изменение файла 1 на следующем поиске
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# Alpha\n" + "текст " * 100, encoding="utf-8")
+    (root / "b.md").write_text("# Beta\n" + "текст " * 100, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+    ps.update(cfg)
+    idx = ps.Index(cfg)
+    _, h = idx.search("текст", k=10, kind="text", refresh=False)
+    assert h and {x[5] for x in h} <= {"Alpha", "Beta"}
+
+    (root / "a.md").write_text("# NewAlpha\n" + "текст " * 100, encoding="utf-8")
+    (root / "b.md").write_text(
+        "# NewBeta\n" + "бетауникальный " * 100, encoding="utf-8"
+    )
+
+    real_changes = ps.changes
+
+    def ordered(cfg_, db):
+        changed, gone, current = real_changes(cfg_, db)
+        changed.sort(key=lambda f: f != "a.md")  # a.md раньше b.md
+        return changed, gone, current
+
+    monkeypatch.setattr(ps, "changes", ordered)
+    real_embed = ps.embed
+
+    def failing(texts):
+        if any("бетауникальный" in t for t in texts):
+            raise RuntimeError("boom")
+        return real_embed(texts)
+
+    monkeypatch.setattr(ps, "embed", failing)
+    with pytest.raises(RuntimeError):
+        ps.update(cfg)
+
+    _, h2 = idx.search("NewAlpha", k=10, kind="text", refresh=False)
+    assert any(x[5] == "NewAlpha" for x in h2)  # файл 1 виден, кэш пересчитан
