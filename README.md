@@ -33,43 +33,74 @@
 
 ## MCP
 
-Запуск: `python mcp_server.py` (или `project_search.py mcp`) по stdio. Инструмент —
-`project_recall(query, project?, kind?, path?, k?)`. Проект берётся по текущей папке
-клиента либо передаётся явно в `project`; при неоднозначности возвращается список
-доступных id.
+Запуск: `./project-search mcp` по stdio (`project_search.py` не исполняемый;
+эквивалент — `uv run python project_search.py mcp` или `uv run python mcp_server.py`).
+Инструмент — `project_recall(query, project?, kind?, path?, k?)`.
 
-`<repo>` — путь к этому репозиторию (например `~/dev/ai/textsearch/project-search`).
+Если `project` не передан, проект определяется по рабочей папке **процесса
+MCP-сервера** (`os.getcwd()`), а не по папке клиента. Когда сервер запущен вне
+рабочей папки клиента, передавайте `project` явно; при неоднозначности
+возвращается список доступных id.
 
-**OpenCode** — `opencode.json`:
+В конфигурациях путь к репозиторию должен быть **абсолютным** — `~` в массивах
+команд JSON не раскрывается. Пример пути:
+`/home/<you>/dev/ai/textsearch/project-search`.
+
+**OpenCode** — `opencode.json`, формат V2 (серверы под `mcp.servers`,
+подключаются сами; поле `enabled` не используется, `disabled: true` — отключить):
 
 ```json
 {
+  "$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "project-search": {
-      "type": "local",
-      "command": [
-        "uv",
-        "run",
-        "--project",
-        "<repo>",
-        "python",
-        "<repo>/mcp_server.py"
-      ],
-      "enabled": true
+    "servers": {
+      "project-search": {
+        "type": "local",
+        "command": [
+          "uv",
+          "run",
+          "--project",
+          "/home/<you>/dev/ai/textsearch/project-search",
+          "python",
+          "/home/<you>/dev/ai/textsearch/project-search/mcp_server.py"
+        ]
+      }
     }
   }
 }
 ```
 
-**Claude Code** — одной командой:
+В legacy-формате V1 сервер лежал прямо под `mcp` и допускал `enabled` (см.
+Migrate from V1 в доках OpenCode).
+
+**Claude Code** — в shell, путь через переменную в кавычках:
 
 ```bash
-claude mcp add project-search -- uv run --project <repo> python <repo>/mcp_server.py
+REPO=/home/<you>/dev/ai/textsearch/project-search
+claude mcp add project-search -- uv run --project "$REPO" python "$REPO/mcp_server.py"
 ```
 
-**Claude Desktop** — тот же command в настройках MCP приложения
-(Settings → Developer → Edit MCP Config, ключ `command`/`args`). Пакет `.mcpb`
-для установки одним файлом — позже (Этап 5).
+**Claude Desktop** — Settings → Developer → Edit Config, полный entry в
+`claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "project-search": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "/home/<you>/dev/ai/textsearch/project-search",
+        "python",
+        "/home/<you>/dev/ai/textsearch/project-search/mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
+Пакет `.mcpb` для установки одним файлом — позже (Этап 5).
 
 ## Модели
 
