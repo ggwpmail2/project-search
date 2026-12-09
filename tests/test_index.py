@@ -24,6 +24,22 @@ def test_update_drops_deleted(project):
     assert ps.db_for(project).execute("select count(*) from chunks").fetchone()[0] == 0
 
 
+def test_embed_input_carries_prefix_and_head(project, monkeypatch):
+    real = ps.embed
+    inputs = []
+
+    def spy(texts):
+        inputs.extend(texts)
+        return real(texts)
+
+    monkeypatch.setattr(ps, "embed", spy)
+    ps.update(project)
+    assert inputs and all(t.startswith("task: search result | ") for t in inputs)
+    # заголовок секции попадает в title (head), а не путь файла
+    assert any("title: Раздел |" in t for t in inputs)
+    assert not any("title: a.md" in t for t in inputs)
+
+
 def test_fts_rows_follow_chunks_and_kind(project):
     ps.update(project)
     db = ps.db_for(project)

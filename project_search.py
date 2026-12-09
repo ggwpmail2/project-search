@@ -518,7 +518,7 @@ def update(
             part = parts[i : i + BATCH]
             vecs = embed(
                 [
-                    prefix + f"title: {f or head} | text: {body}"
+                    prefix + f"title: {head or f} | text: {body}"
                     for _, _, head, body in part
                 ]
             )
