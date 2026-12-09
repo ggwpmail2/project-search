@@ -644,10 +644,12 @@ def rerank(query: str, docs: list[str]):
         ValueError,
     ):
         return None
-    # score обязан быть конечным int/float: bool — подвид int, а NaN/Inf дали бы
-    # бессмысленный порядок; индексы — целые и полная перестановка 0..n-1
+    # score — настоящее число: bool отвергаем (подвид int), int конечен всегда, а float
+    # обязан быть конечным — NaN/Inf дают бессмысленный порядок (math.isfinite на huge int бросает OverflowError)
     if any(
-        not isinstance(s, (int, float)) or isinstance(s, bool) or not math.isfinite(s)
+        isinstance(s, bool)
+        or not isinstance(s, (int, float))
+        or (isinstance(s, float) and not math.isfinite(s))
         for s in scores
     ):
         return None

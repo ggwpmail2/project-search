@@ -214,6 +214,25 @@ def test_rerank_rejects_nonfinite_score(monkeypatch, score):
     assert ps.rerank("q", ["d0", "d1"]) is None
 
 
+def test_rerank_accepts_huge_int_score(monkeypatch):
+    # int всегда конечен; math.isfinite(10**309) бросает OverflowError, поэтому huge int обязан
+    # проходить без вызова isfinite (сортировка по -score для int тоже точная, float 1e309 = inf)
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        _urlopen(
+            {
+                "results": [
+                    {"index": 0, "relevance_score": 10**309},
+                    {"index": 1, "relevance_score": 0.5},
+                ]
+            }
+        ),
+    )
+    assert ps.rerank("q", ["d0", "d1"]) == [0, 1]
+
+
 @pytest.mark.parametrize("payload", BAD_RERANK)
 def test_search_falls_back_to_vector_when_rerank_broken(multi, monkeypatch, payload):
     ps.update(multi)
