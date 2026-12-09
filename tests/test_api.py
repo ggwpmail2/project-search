@@ -49,7 +49,7 @@ def api(project, monkeypatch):
             headers=headers,
         )
         try:
-            response = urllib.request.urlopen(req, timeout=5)
+            response = urllib.request.urlopen(req, timeout=10)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -57,6 +57,7 @@ def api(project, monkeypatch):
             return response.status, json.loads(response.read() or b"null")
 
     try:
+        request.server = srv
         yield request
     finally:
         srv.shutdown()
@@ -86,6 +87,85 @@ def test_provider_assignment_and_delete(api):
     assert status == 409 and conflict["projects"] == ["p"]
     assert api("/api/model", "PUT", {"project": "p", "embed": ""})[0] == 200
     assert api("/api/providers/e2", "DELETE") == (204, None)
+
+
+@pytest.mark.parametrize("has_named_entry", [False, True])
+def test_renamed_default_counts_project_assignments(api, project, has_named_entry):
+    profiles = ps.load_providers()
+    profiles["local-rerank"]["id"] = "renamed-rerank"
+    if has_named_entry:
+        profiles["renamed-rerank"] = dict(profiles["local-rerank"])
+    ps.save_providers(profiles)
+    ps.save_registry(
+        {
+            "p": project,
+            "explicit": {
+                **project,
+                "id": "explicit",
+                "models": {"rerank": "local-rerank"},
+            },
+            "off": {**project, "id": "off", "models": {"rerank": "0"}},
+        }
+    )
+    status, data = api("/api/providers")
+    assert status == 200
+    rows = [p for p in data["providers"] if p["id"] == "renamed-rerank"]
+    assert rows and all(row["projects"] == ["explicit", "p"] for row in rows)
+    status, data = api("/api/providers/renamed-rerank", "DELETE")
+    assert status == 409 and data["projects"] == ["explicit", "p"]
+
+
+def test_duplicate_provider_does_not_replace_existing_profile(api):
+    profile = {
+        "id": "e",
+        "type": "embed",
+        "url": "http://localhost:1/v1/embeddings",
+        "model": "original",
+    }
+    assert api("/api/providers", "POST", profile)[0] == 201
+    assert api("/api/providers", "POST", {**profile, "model": "replacement"}) == (
+        409,
+        {"error": "профиль существует"},
+    )
+    assert ps.load_providers()["e"]["model"] == "original"
+
+
+def test_broken_provider_keeps_other_rows_available_for_listing(api):
+    profiles = ps.load_providers()
+    profiles["bad"] = {"id": "bad", "url": "http://user:secret@localhost/"}
+    ps.save_providers(profiles)
+    status, data = api("/api/providers")
+    assert status == 200
+    rows = {p["id"]: p for p in data["providers"]}
+    assert "local-embed" in rows
+    assert rows["bad"]["available"] is False and rows["bad"]["error"]
+    assert "secret" not in json.dumps(rows["bad"])
+
+
+def test_model_get_rejects_broken_assignment_without_exposing_details(api, project):
+    ps.save_registry(
+        {"p": {**project, "models": {"embed": "https://user:secret@localhost/"}}}
+    )
+    status, data = api("/api/model?project=p")
+    assert status == 400 and data["error"]
+    assert "secret" not in data["error"]
+    assert not ps.providers_path().exists()
+
+
+def test_mutation_with_stalled_body_returns_bad_request(api):
+    status, data = api("/api/providers", "POST", b"{}", headers={"Content-Length": "3"})
+    assert status == 400 and data["error"]
+
+
+def test_reindex_status_takes_snapshot_under_job_lock(api):
+    class Job(dict):
+        def copy(self):
+            assert api.server.reindex_lock.locked()
+            return super().copy()
+
+    job = {"running": True, "done": 1, "total": 2, "error": None}
+    api.server.reindex_jobs["p"] = Job(job)
+    assert api("/api/reindex?project=p") == (200, job)
 
 
 @pytest.mark.parametrize(
@@ -263,13 +343,14 @@ def wait_for_reindex(api):
     pytest.fail("переиндексация не завершилась")
 
 
-def test_background_reindex_reports_system_exit_without_exposing_error(
-    api, project, monkeypatch
+@pytest.mark.parametrize("error_type", [SystemExit, RuntimeError])
+def test_background_reindex_does_not_expose_unknown_error(
+    api, project, monkeypatch, error_type
 ):
     ps.update(project)
 
     def fail(*args, **kwargs):
-        raise SystemExit("https://user:secret@localhost/")
+        raise error_type("https://user:secret@localhost/")
 
     monkeypatch.setattr(ps, "embed", fail)
     assert api("/api/reindex", "POST", {"project": "p"})[0] == 202
@@ -277,6 +358,23 @@ def test_background_reindex_reports_system_exit_without_exposing_error(
     assert job["error"] and "secret" not in job["error"]
     status, data = api("/api/projects")
     assert status == 200 and data["projects"][0]["error"] is None
+
+
+def test_background_reindex_reports_changed_profile(api, monkeypatch):
+    url = "http://localhost:1/v1/embeddings"
+    ps.add_provider("e", "embed", url, model="original")
+    original_embed = ps.embed
+
+    def embed_after_profile_change(*args, **kwargs):
+        ps.add_provider("e", "embed", url, model="replacement")
+        return original_embed(*args, **kwargs)
+
+    monkeypatch.setattr(ps, "embed", embed_after_profile_change)
+    assert api("/api/reindex", "POST", {"project": "p", "embed": "e"})[0] == 202
+    assert (
+        wait_for_reindex(api)["error"] == "профиль изменился во время сборки; повторите"
+    )
+    assert api("/api/model?project=p")[1]["embed"] == "local-embed"
 
 
 def test_search_follows_legacy_db_pointer(api, project):

@@ -185,12 +185,15 @@ def providers_path() -> Path:
     return cache_dir() / "providers.json"
 
 
-def load_providers() -> dict[str, dict]:
+def load_providers(*, seed: bool = True) -> dict[str, dict]:
     """Профили из providers.json; при первом чтении сеет local-embed/local-rerank из env.
     Сид идёт под локом с повторной проверкой файла: конкурентный add не затирается."""
     f = providers_path()
-    if f.exists():
+    try:
         return json.loads(f.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not seed:
+            return {}
     with _registry_lock():
         if f.exists():  # конкурентное сохранение успело записать — не затирать defaults
             return json.loads(f.read_text(encoding="utf-8"))
@@ -336,24 +339,26 @@ def _profile_field_error(p) -> str | None:
     return None
 
 
-def _stored_default_provider(kind: str) -> dict | None:
+def _stored_default_provider(kind: str, profiles: dict | None = None) -> dict | None:
     """Дефолтный профиль из providers.json без сида: правка local-* действует
     на неявный выбор сразу, а status/чтение индекса не создают файл (read-only).
     Стор отсутствует/битый/не тот тип/не тот объект → None — вызывающий падает
     на env; файл пользователя при этом не перезаписывается."""
-    try:
-        p = json.loads(providers_path().read_text(encoding="utf-8"))[
-            "local-embed" if kind == "embed" else "local-rerank"
-        ]
-    except (OSError, ValueError, KeyError, TypeError):
+    if profiles is None:
+        try:
+            profiles = json.loads(providers_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(profiles, dict):
         return None
+    p = profiles.get(f"local-{kind}")
     if _profile_field_error(p) is not None:
         return None  # битые поля → env-fallback, без записи в файл
     # у rerank пустой url — не битость, а «выключен»: отдаём, решит provider_for
     return p if p["type"] == kind else None
 
 
-def provider_for(cfg: dict, kind: str) -> dict | None:
+def provider_for(cfg: dict, kind: str, *, seed: bool = True) -> dict | None:
     """Профиль транспорта для вида: явный cfg['models'][kind] (rerank «»/'0' — выкл),
     иначе дефолт вида из стора (env — fallback); неизвестный id — RuntimeError,
     без молчаливой подмены. У rerank пустой/«0» url означает выключение → None."""
@@ -363,7 +368,7 @@ def provider_for(cfg: dict, kind: str) -> dict | None:
     if kind == "rerank" and sel in ("", "0"):
         return None
     if sel:
-        prov = load_providers()
+        prov = load_providers(seed=seed)
         if sel not in prov:
             raise RuntimeError(
                 f"неизвестный профиль '{sel}'. Доступны: "
@@ -1583,15 +1588,54 @@ def _assigned_models(cfg: dict) -> dict:
     return {"embed": _assigned_profile(cfg, "embed"), "rerank": rerank_id}
 
 
-def _projects_using(pid: str, registry: dict) -> list[str]:
-    return sorted(
-        project
-        for project, cfg in registry.items()
-        if pid in (_assigned_profile(cfg, "embed"), _assigned_profile(cfg, "rerank"))
+def _provider_key(profiles: dict, pid: str) -> str | None:
+    if pid in profiles:
+        return pid
+    return next(
+        (
+            key
+            for key, p in profiles.items()
+            if isinstance(p, dict) and p.get("id") == pid
+        ),
+        None,
     )
 
 
-def _provider_status(profile: dict, projects: list[str]) -> dict:
+def _projects_using(pid: str, registry: dict, profiles: dict) -> list[str]:
+    ids, default_kinds = [pid], set()
+    for kind in ("embed", "rerank"):
+        default = _stored_default_provider(kind, profiles)
+        if default is not None and pid in (f"local-{kind}", default["id"]):
+            ids.extend((f"local-{kind}", default["id"]))
+            default_kinds.add(kind)
+    projects = []
+    for project, cfg in registry.items():
+        models = cfg.get("models") or {}
+        embed, rerank_id = models.get("embed"), models.get("rerank")
+        if (
+            embed in ids
+            or (not embed and "embed" in default_kinds)
+            or (rerank_id not in ("", "0") and rerank_id in ids)
+            or (rerank_id is None and "rerank" in default_kinds)
+        ):
+            projects.append(project)
+    return sorted(projects)
+
+
+def _provider_status(pid: str, profile, projects: list[str]) -> dict:
+    if _profile_field_error(profile) is not None or (
+        isinstance(profile["timeout"], float) and not math.isfinite(profile["timeout"])
+    ):
+        return {
+            "id": pid,
+            "type": "",
+            "url": "",
+            "model": "",
+            "timeout": 0,
+            "available": False,
+            "projects": projects,
+            "error": "Некорректный профиль",
+        }
     row = {key: profile[key] for key in ("id", "type", "model", "timeout")}
     row.update(
         url=_public_provider_url(profile["url"]), available=False, projects=projects
@@ -1699,7 +1743,9 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 self._json(
                     {
                         "providers": [
-                            _provider_status(profile, _projects_using(pid, registry))
+                            _provider_status(
+                                pid, profile, _projects_using(pid, registry, profiles)
+                            )
                             for pid, profile in sorted(profiles.items())
                         ]
                     },
@@ -1708,9 +1754,20 @@ class _ApiHandler(BaseHTTPRequestHandler):
             elif u.path in ("/api/model", "/api/reindex"):
                 cfg = self._project(qs.get("project", [""])[0])
                 if u.path == "/api/model":
-                    self._json(_assigned_models(cfg), no_store=True)
+                    try:
+                        provider_for(cfg, "embed", seed=False)
+                        provider_for(cfg, "rerank", seed=False)
+                        models = _assigned_models(cfg)
+                    except RuntimeError:
+                        self._json(
+                            {"error": "Некорректное назначение профиля проекта"}, 400
+                        )
+                    else:
+                        self._json(models, no_store=True)
                 else:
-                    self._json(self._reindex_status(cfg["id"]), no_store=True)
+                    with self.server.reindex_lock:
+                        status = self._reindex_status(cfg["id"])
+                    self._json(status, no_store=True)
             else:
                 self._json({"error": f"нет пути: {u.path}"}, 404)
         except SystemExit as e:  # unknown project / не резолвится из cwd
@@ -1730,7 +1787,10 @@ class _ApiHandler(BaseHTTPRequestHandler):
         if not 0 < size <= 65536:
             raise RuntimeError("Размер JSON должен быть от 1 до 65536 байт")
         self.connection.settimeout(5)
-        raw = self.rfile.read(size)
+        try:
+            raw = self.rfile.read(size)
+        except TimeoutError:
+            raise RuntimeError("Не удалось дочитать тело JSON") from None
         try:
             body = json.loads(raw.decode("utf-8"))
         except (ValueError, RecursionError):
@@ -1778,23 +1838,35 @@ class _ApiHandler(BaseHTTPRequestHandler):
         timeout = body.get("timeout")
         if isinstance(timeout, float) and not math.isfinite(timeout):
             raise RuntimeError("Таймаут должен быть конечным числом")
-        p = add_provider(
-            body.get("id"),
-            body.get("type"),
-            body.get("url"),
-            body.get("model", ""),
-            body.get("api_key_env", ""),
-            timeout,
-        )
-        self._json({"id": p["id"]}, 201)
+        pid = body.get("id")
+        with _registry_lock():
+            exists = pid and _provider_key(load_providers(), pid) is not None
+            if not exists:
+                add_provider(
+                    pid,
+                    body.get("type"),
+                    body.get("url"),
+                    body.get("model", ""),
+                    body.get("api_key_env", ""),
+                    timeout,
+                )
+        if exists:
+            self._json({"error": "профиль существует"}, 409)
+        else:
+            self._json({"id": pid}, 201)
 
     def _delete_provider(self, pid: str) -> None:
         with _registry_lock():
-            exists = pid in load_providers()
-            projects = _projects_using(pid, load_registry()) if exists else []
-            if exists and not projects:
-                remove_provider(pid)
-        if not exists:
+            profiles = load_providers()
+            key = _provider_key(profiles, pid)
+            projects = (
+                _projects_using(key, load_registry(), profiles)
+                if key is not None
+                else []
+            )
+            if key is not None and not projects:
+                remove_provider(key)
+        if key is None:
             self._json({"error": "Провайдер не найден"}, 404)
         elif projects:
             self._json(
@@ -1847,8 +1919,14 @@ class _ApiHandler(BaseHTTPRequestHandler):
             reindex_project(pid, embed=embed, progress=job)
         except EmbedDown:
             error = "Сервер эмбеддингов не отвечает"
-        except (Exception, SystemExit):
+        except (Exception, SystemExit) as e:
             error = "Переиндексация не удалась"
+            if isinstance(e, RuntimeError) and str(e) in (
+                "профиль изменился во время сборки; повторите",
+                "проект удалён во время сборки; повторите",
+                "корень проекта изменился во время сборки; повторите",
+            ):
+                error = str(e)
         finally:
             with self.server.reindex_lock:
                 job.update(running=False, error=error)
