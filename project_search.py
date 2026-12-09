@@ -480,6 +480,7 @@ def set_project_models(
             # указатель строился под прежний профиль — без reindex он вёл бы
             # поиск на чужие векторы; снимаем, путь снова считается по профилю
             entry.pop("db", None)
+            entry.pop("db_model", None)
         save_registry(reg)
         return entry
 
@@ -499,6 +500,15 @@ def _drop_built(built: Path) -> None:
             p.unlink()
 
 
+def _registry_selects(pid: str, built: Path) -> bool:
+    """Уже опубликовано? Реестр пишется атомарно, поэтому состояние надёжнее
+    флага: прерывание могло прийти между записью файла и присвоением флага."""
+    try:
+        return load_registry().get(pid, {}).get("db") == str(built)
+    except Exception:
+        return False
+
+
 def reindex_project(
     pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
 ) -> dict:
@@ -506,9 +516,11 @@ def reindex_project(
     раз, update строит в уникальный новый файл <key>.<uuid>.db (cfg с
     _db_override) — активная БД не переименовывается и не трогается, активный
     провайдер может быть недоступен, параллельные reindex не мешают друг другу.
-    При успехе в реестр пишется models.embed = id цели и cfg["db"] =
-    построенный путь (абсолютный): переключение без rename, WAL/старые файлы
-    не задеты. При ошибке построенный файл удаляется целиком, реестр и активный
+    При успехе в реестр пишется models.embed = id цели, cfg["db"] = построенный
+    путь (абсолютный) и cfg["db_model"] = model_id сборки (указатель годится,
+    пока эндпоинт отдаёт ту же модель): переключение без rename, WAL/старые
+    файлы не задеты. При ошибке ДО фиксации реестра построенный файл удаляется
+    целиком (после — остаётся: реестр на него указывает), реестр и активный
     индекс не меняются; старые индексы не удаляются никогда. embed=None —
     пересборка активного (указанного) индекса без переключения (как index).
     Идентичность профиля (id,type,url,model,api_key_env,timeout) и realpath(root)
@@ -529,6 +541,9 @@ def reindex_project(
     ep = provider_for(target, "embed")  # резолв один раз: объект уходит в update
     built = _fresh_db_path(target, ep)  # свой новый файл на вызов
     captured_root = os.path.realpath(cfg["root"])
+    published = (
+        False  # после фиксации реестра файл удалять нельзя: на него уже указывают
+    )
     try:
         changed, gone, chunks = update(
             {**target, "_db_override": str(built)}, progress, log, profile=ep
@@ -559,11 +574,19 @@ def reindex_project(
                         "embed": embed if embed else ep["id"],
                     }
                     entry["db"] = str(built)  # абсолютный путь: смена указателя
+                    # модель, под которой собран индекс: пока она та же — указатель
+                    # годится, смена модели на профиле вернёт вычисленный путь
+                    entry["db_model"] = model_id(ep)
                     save_registry(reg)
+                    published = True  # реестр зафиксирован: прерывание ниже не удаляет
                 except OSError as e:  # диск/права — строка, а не traceback
                     raise RuntimeError(f"публикация индекса не удалась: {e}") from e
     except BaseException:
-        _drop_built(built)  # неудачная сборка уходит целиком, реестр не тронут
+        # публикация = флаг после save И состояние реестра (запись атомарна):
+        # прерывание между записью реестра и присвоением флага (Ctrl-C внутри
+        # save_registry) не должно удалить уже выбранный файл
+        if not published and not _registry_selects(cfg["id"], built):
+            _drop_built(built)
         raise
     if progress is not None:
         progress.update(changed=changed, gone=gone, chunks=chunks)
@@ -968,10 +991,13 @@ def db_path(cfg: dict, profile: dict | None = None) -> Path:
         # внутренняя сборка reindex: путь очередного уникального файла, выше
         # указателя (db_for/_index_lock/progress_path идут через db_path)
         return Path(override)
-    if pointer := cfg.get("db"):
-        # указатель из реестра: переключение reindex — смена пути, без rename
-        return Path(pointer)
     ep = profile if profile is not None else provider_for(cfg, "embed")
+    if pointer := cfg.get("db"):
+        # указатель действует, только пока эндпоинт отдаёт ту же модель, что и
+        # при сборке (db_model): смена модели на том же профиле — иначе векторы
+        # разных моделей смешались бы в одном индексе
+        if cfg.get("db_model") == model_id(ep):
+            return Path(pointer)
     return cache_dir() / (_index_key(cfg, ep) + ".db")
 
 

@@ -926,5 +926,46 @@ def test_changing_embed_profile_drops_db_pointer(tmp_path, monkeypatch, project)
     assert ps.load_registry()["p"]["db"] == out["db"]
     ps.set_project_models("p", embed="local-embed")  # смена — указатель снят
     reg = ps.load_registry()["p"]
-    assert "db" not in reg
+    assert "db" not in reg and "db_model" not in reg
     assert ps.db_path(reg) == ps.db_path(project)  # снова считается по профилю
+
+
+def test_interrupt_after_save_keeps_selected_db(tmp_path, monkeypatch, project):
+    # Ctrl-C сразу после фиксации реестра (между save и выходом из локов):
+    # опубликованный файл удалять нельзя — реестр уже указывает на него
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    old_db = ps.db_path(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    real_save = ps.save_registry
+
+    def save_then_interrupt(reg):
+        real_save(reg)
+        raise KeyboardInterrupt  # прерывание между save и выходом из контекстов
+
+    monkeypatch.setattr(ps, "save_registry", save_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        ps.reindex_project("p", "e2")
+    reg = ps.load_registry()["p"]
+    pointed = Path(reg["db"])
+    assert pointed.exists()  # опублированный файл НЕ удалён
+    assert reg["models"]["embed"] == "e2" and reg["db_model"] == "fake"
+    assert old_db.exists()
+
+
+def test_db_pointer_inactive_when_model_changes(tmp_path, monkeypatch, project):
+    # эндпоинт начал отдавать другую модель под тем же профилем: указатель
+    # перестаёт действовать (db_model != model_id), путь считается по ключу —
+    # векторы разных моделей в одном индексе не мешаются
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    out = ps.reindex_project("p", "e2")
+    pointed = Path(out["db"])
+    assert out["db_model"] == "fake"  # модель сборки зафиксирована
+    assert ps.db_path(ps.load_registry()["p"]) == pointed  # указатель активен
+    monkeypatch.setattr(ps, "model_id", lambda *a, **k: "other")  # сервер сменил модель
+    fallback = ps.db_path(ps.load_registry()["p"])
+    assert fallback != pointed and fallback.suffix == ".db"  # вычисленный путь
