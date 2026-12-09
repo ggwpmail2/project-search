@@ -173,3 +173,23 @@ def test_embed_rejects_infinite_norm(monkeypatch):
     )
     with pytest.raises(RuntimeError):
         ps.embed(["a"])
+
+
+def test_same_root_different_projects_get_own_db(tmp_path, monkeypatch, fake_model):
+    # два проекта с одним root и разными kinds не должны вытеснять друг друга
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "shared"
+    root.mkdir()
+    (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
+    (root / "b.py").write_text(
+        "def getUserProfile(user):\n    return 1\n" * 30, encoding="utf-8"
+    )
+    cfg_a = ps.default_config("a", str(root), ["text"])
+    cfg_b = ps.default_config("b", str(root), ["code"])
+    assert ps.db_path(cfg_a) != ps.db_path(cfg_b)
+    ps.update(cfg_a)
+    ps.update(cfg_b)
+    db = ps.db_for(cfg_a)
+    assert db.execute("select count(*) from files").fetchone()[0] == 1
+    assert db.execute("select count(*) from chunks").fetchone()[0] >= 1
+    db.close()

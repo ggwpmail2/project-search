@@ -472,7 +472,8 @@ def embed_prefix(kind: str) -> str:
 
 
 def db_path(cfg: dict) -> Path:
-    key = os.path.realpath(cfg["root"]) + "\0" + model_id()
+    # id в ключе: разные проекты с одним root (напр. код и wiki) получают свои индексы
+    key = os.path.realpath(cfg["root"]) + "\0" + model_id() + "\0" + cfg["id"]
     return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
 
 
