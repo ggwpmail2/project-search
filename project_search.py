@@ -208,3 +208,165 @@ def list_files(cfg: dict) -> list[tuple[str, str]]:
             out.append((f, kind))
             break
     return out
+
+
+# --- нарезка на куски и лексические запросы (алгоритмы перенесены из textsearch/codesearch) ---
+
+TARGET, OVERLAP, MAX_CHARS = (
+    1200,
+    250,
+    2500,
+)  # символов на кусок текста, перекрытие, жёсткий предел
+WINDOW, STEP = 40, 30  # строк в окне кода и сдвиг
+
+HEAD = re.compile(
+    r"^\s*(?:(#{1,6})\s+(\S.*)|(Глава\s+(?:\d+|(?:[а-яё]+\s+)?[а-яё]+[аь]я)(?:\.|$).*))$",
+    re.I,
+)
+DECL = re.compile(
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+|final\s+)?(?:public\s+|private\s+|protected\s+)?(?:static\s+)?"
+    r"(?:async\s+)?(?:class|interface|trait|enum|function|def|func|type)\s+\w+"
+    r"|^\s*(?:export\s+)?(?:const|let)\s+\w+\s*=\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>"
+)
+HEADER = re.compile(r"licen[cs]e|copyright|\(c\)", re.I)
+
+STOP_TEXT = set(
+    """the and are for from how what when where which who why with that this into about
+как где что это для при или чем его её она они оно там тут ли из на по от до за со во но же
+кто когда почему зачем был была было были быть есть нет так уже ещё даже только тоже очень
+этот эта эти том тем той них ней ним ему мне тебя себя свой своя свои который которая которые
+над под про без после перед между через глава главе главы главах сцена сцене
+""".split()
+)
+STOP_CODE = set(
+    """a an and are as at be by can do does for from get go how i in into is it its of on or set
+should that the their there these this to use used uses using via was what when where which who why will
+with without you your again several times after before about code file files function method class
+как где что это для при или чем его она они там тут ли из на по от до за с со в во и а но же
+""".split()
+)
+
+
+def split_camel(text: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text)
+
+
+def stem(w: str) -> str:
+    # ponytail: грубый стемминг обрезкой окончаний; точнее — snowball, если префиксов станет мало
+    return w if len(w) <= 4 else w[: max(4, len(w) - 3)]
+
+
+def sections(lines: list[str]):
+    """Режет текст по заголовкам (# Markdown и «Глава …»). Отдаёт (путь заголовков, начало, конец)."""
+    stack, head, start = [], "", 0
+    for i, line in enumerate(lines):
+        m = HEAD.match(line)
+        if not m:
+            continue
+        if i > start:
+            yield head, start, i
+        level, title = (len(m[1]), m[2]) if m[1] else (1, m[3])
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title.strip()))
+        head, start = " › ".join(t for _, t in stack), i
+    if len(lines) > start:
+        yield head, start, len(lines)
+
+
+def chunks_text(text: str) -> list[tuple[int, int, str, str]]:
+    """Куски ~TARGET символов по границам строк (абзацев), с перекрытием, не через заголовок."""
+    lines = text.splitlines()
+    out = []
+    for head, a, b in sections(lines):
+        start = a
+        while start < b:
+            end, size = start, 0
+            while end < b and (size < TARGET or end == start):
+                size += len(lines[end]) + 1
+                end += 1
+            body = "\n".join(lines[start:end]).strip()
+            if body:
+                out.append((start + 1, end, head, body[:MAX_CHARS]))
+            if end >= b:
+                break
+            back, ov = end, 0
+            while back > start + 1 and ov < OVERLAP:
+                back -= 1
+                ov += len(lines[back]) + 1
+            start = back
+    return out
+
+
+def is_comment(line: str) -> bool:
+    s = line.lstrip()
+    return s.startswith(("//", "/*", "*")) or (
+        s.startswith("#") and not s.startswith(("#[", "#!"))
+    )
+
+
+def header_end(lines: list[str]) -> int:
+    i = 0
+    while i < len(lines) and (
+        not lines[i].strip()
+        or lines[i].lstrip().startswith(("<?php", "#!", "declare("))
+    ):
+        i += 1
+    if i >= len(lines) or not is_comment(lines[i]):
+        return 0
+    j = i
+    if lines[i].lstrip().startswith("/*"):
+        while j < len(lines) and "*/" not in lines[j]:
+            j += 1
+        j += 1
+    else:
+        while j < len(lines) and is_comment(lines[j]):
+            j += 1
+    if j - i > 40 or not HEADER.search("\n".join(lines[i:j])):
+        return 0
+    while j < len(lines) and not lines[j].strip():
+        j += 1
+    return j
+
+
+def chunks_code(text: str) -> list[tuple[int, int, str, str]]:
+    """Куски кода: индекс деклараций (0,0) + скользящие окна по WINDOW строк."""
+    lines = text.splitlines()
+    out = []
+    decls = [l.strip() for l in lines if DECL.match(l)]
+    if decls:
+        out.append((0, 0, "", "\n".join(decls)[:MAX_CHARS]))
+    first = header_end(lines)
+    for start in range(first, max(len(lines) - WINDOW + STEP, first + 1), STEP):
+        body = "\n".join(lines[start : start + WINDOW]).strip()
+        if body:
+            out.append(
+                (start + 1, min(start + WINDOW, len(lines)), "", body[:MAX_CHARS])
+            )
+    return out
+
+
+def chunks_for(kind: str, text: str) -> list[tuple[int, int, str, str]]:
+    if kind == "code":
+        return chunks_code(text)
+    return chunks_text(text)
+
+
+def fts_query_code(query: str) -> str:
+    if re.search(r"[а-яё]", query, re.I):
+        return ""  # кириллица в code-индексе бессмысленна
+    words = {
+        w.lower()
+        for w in re.findall(r"\w+", f"{query} {split_camel(query)}")
+        if len(w) > 1 and w.lower() not in STOP_CODE
+    }
+    return " OR ".join(f'"{w}"' for w in sorted(words))
+
+
+def fts_query_text(query: str) -> str:
+    words = {
+        w.lower()
+        for w in re.findall(r"\w+", query)
+        if len(w) > 2 and w.lower() not in STOP_TEXT
+    }
+    return " OR ".join(f'"{stem(w)}"*' for w in sorted(words))
