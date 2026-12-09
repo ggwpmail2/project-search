@@ -17,6 +17,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -27,14 +28,16 @@ KINDS = ("code", "text", "wiki")
 
 def _redact_url(url: str) -> str:
     """URL без userinfo для печати: в netloc отбрасывается всё до ПОСЛЕДНЕГО @
-    (пароль может содержать @, напр. user:pa@ss@host). Некорректный URL (ValueError
-    от urlsplit) не показываем целиком — только плейсхолдер: в нём могут быть креды,
-    которые парсер не смог выделить."""
+    (пароль может содержать @). Authority не выделена (битая схема вида
+    https:/user:pass@host/v1 — creds уехали в path) или url не парсится:
+    плейсхолдер, сырым таким строкам место только в запросах, не в логах."""
     try:
         parts = urllib.parse.urlsplit(url)
-        netloc = (
-            parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
-        )
+        if not parts.netloc and "@" in url:
+            return "<некорректный url>"
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[-1]
         return parts._replace(netloc=netloc).geturl()
     except ValueError:
         return "<некорректный url>"
@@ -228,15 +231,21 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
     if not url:
         raise SystemExit("Нужен url провайдера")
     try:
-        netloc = urllib.parse.urlsplit(url).netloc
-        has_userinfo = "@" in netloc  # всё до последнего @ — userinfo (пароль с @)
-    except ValueError:
-        has_userinfo = True  # некорректный URL (битые скобки и т.п.) — тоже отклоняем
-    if has_userinfo:
+        parts = urllib.parse.urlsplit(url)
+        # «0» — маркер «выключен» у реранкера (семантика provider_for), не URL
+        ok = (url == "0" and type == "rerank") or (
+            parts.scheme in ("http", "https") and bool(parts.hostname)
+        )
+        has_userinfo = "@" in parts.netloc or (
+            not parts.netloc and "@" in url  # битая схема: https:/user:pass@host/...
+        )
+    except ValueError:  # битые скобки и т.п. — тоже отказ
+        ok, has_userinfo = False, True
+    if not ok or has_userinfo:
         # сам url в ошибку не включаем: он и есть небезопасная часть
         raise SystemExit(
-            f"URL профиля '{pid}' не должен содержать креды в userinfo "
-            "(и должен быть корректным): ключ задаётся через api_key_env"
+            f"Некорректный URL профиля '{pid}': нужен http(s)://hostname "
+            "без кредов в userinfo; ключ задаётся через api_key_env"
         )
     p = {
         "id": pid,
@@ -460,9 +469,17 @@ def set_project_models(
         return entry
 
 
+def _staging_path(final: Path) -> Path:
+    """Уникальный staging на вызов (`<final>.<pid>-<uuid>.building`): параллельные
+    reindex в одну цель не делят .building и не чужие файлы друг друга; чистка
+    работает только со своим именем. Финальный per-index lock остаётся точкой
+    координации публикации."""
+    return Path(f"{final}.{os.getpid()}-{uuid.uuid4().hex[:12]}.building")
+
+
 def _drop_staging(staging: Path) -> None:
-    """Остатки staged-сборки: сам файл, его progress/lock, wal/shm. Ошибка удаления
-    не должна маскировать исходный сбой сборки."""
+    """Остатки СВОЕЙ staged-сборки (имя уникально): сам файл, progress, lock, wal/shm.
+    Ошибка удаления не должна маскировать исходный сбой сборки."""
     for p in staging.parent.glob(staging.name + "*"):
         with contextlib.suppress(OSError):
             p.unlink()
@@ -472,11 +489,14 @@ def reindex_project(
     pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
 ) -> dict:
     """Смена профиля эмбеддингов через staged-сборку: цель резолвится ОДИН раз
-    в начале, update получает этот объект и строит в <final>.building (cfg с
-    _db_override) — активная БД и активный профиль во время сборки не трогаются,
-    даже если активный провайдер недоступен. При успехе: сверка идентичности
-    профиля (id,url,model,api_key_env,timeout) и realpath(root) с пойманными
-    значениями → os.replace(staging, final) → запись models.embed в реестр.
+    в начале, update получает этот объект и строит в уникальный
+    <final>.<pid>-<uuid>.building (cfg с _db_override) — активная БД и активный
+    профиль во время сборки не трогаются, даже если активный провайдер недоступен,
+    а параллельные reindex не делят staging. При успехе: под финальным per-index
+    lock — сверка идентичности профиля (id,type,url,model,api_key_env,timeout) и
+    realpath(root) с пойманными значениями, wal/shm финала сняты, старый индекс
+    убран в <final>.old → os.replace(staging, final) → запись models.embed в
+    реестр → .old удалён; при сбое записи .old возвращается на место.
     embed=None — пересборка активного индекса без переключения (как index).
     При ошибке staging удаляется, активный индекс и профиль не меняются.
     EmbedDown — наружу (main → rc 1); прочие ошибки — RuntimeError (SystemExit
@@ -494,43 +514,69 @@ def reindex_project(
     target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
     ep = provider_for(target, "embed")  # резолв один раз: объект уходит в update
     final = db_path(target, ep)  # только цель: активный провайдер не опрашивается
-    staging = Path(str(final) + ".building")
-    _drop_staging(staging)  # остатки упавшей прошлой сборки
+    staging = _staging_path(final)  # свой .building на вызов: параллельные не мешают
+    _drop_staging(staging)  # остатки своей же прошлой сборки (имя уникально)
+    old = Path(str(final) + ".old")
     captured_root = os.path.realpath(cfg["root"])
     try:
         changed, gone, chunks = update(
             {**target, "_db_override": str(staging)}, progress, log, profile=ep
         )
-        with _registry_lock():
-            prov = load_providers()
-            cur = prov.get(embed if embed else ep["id"])
-            if cur is None or any(
-                cur.get(k) != ep.get(k)
-                for k in ("id", "url", "model", "api_key_env", "timeout")
-            ):
-                raise RuntimeError("профиль изменился во время сборки; повторите")
-            reg = load_registry()
-            entry = reg.get(cfg["id"])
-            if entry is None:
-                raise RuntimeError("проект удалён во время сборки; повторите")
-            if os.path.realpath(entry["root"]) != captured_root:
-                raise RuntimeError(
-                    "корень проекта изменился во время сборки; повторите"
-                )
-            try:
-                os.replace(staging, final)  # атомарная подмена до записи реестра
-            except OSError as e:
-                raise RuntimeError(f"не удалось подменить индекс: {e}") from e
-            # '' → id резолвленного профиля (обычно local-embed), не пустая строка
-            entry["models"] = {
-                **(entry.get("models") or {}),
-                "embed": embed if embed else ep["id"],
-            }
-            save_registry(reg)
+        # тот же per-index lock, что у update: пока он взят, ни один index не держит
+        # final/WAL открытыми; реестр — вторым и коротким (циклов локов нет:
+        # update/индексатор реестра не ждут)
+        with _index_lock(target, ep):
+            with _registry_lock():
+                prov = load_providers()
+                cur = prov.get(embed if embed else ep["id"])
+                if cur is None or any(
+                    cur.get(k) != ep.get(k)
+                    for k in ("id", "type", "url", "model", "api_key_env", "timeout")
+                ):
+                    raise RuntimeError("профиль изменился во время сборки; повторите")
+                reg = load_registry()
+                entry = reg.get(cfg["id"])
+                if entry is None:
+                    raise RuntimeError("проект удалён во время сборки; повторите")
+                if os.path.realpath(entry["root"]) != captured_root:
+                    raise RuntimeError(
+                        "корень проекта изменился во время сборки; повторите"
+                    )
+                # wal/shm финала: писатели держат этот же lock, значит файлы либо
+                # брошены упавшим писателем, либо от читателей старого inode —
+                # новый final не должен унаследовать wal для replay; SQLite
+                # создаст свои при первом открытии нового файла
+                moved_old = False
+                try:
+                    for suffix in ("-wal", "-shm"):
+                        Path(str(final) + suffix).unlink(missing_ok=True)
+                    if final.exists():
+                        old.unlink(missing_ok=True)  # остаток публикации без unlink
+                        os.replace(final, old)  # старый индекс в резерв до подмены
+                        moved_old = True
+                    os.replace(staging, final)  # атомарная подмена до записи реестра
+                    # '' → id резолвленного профиля, не пустая строка
+                    entry["models"] = {
+                        **(entry.get("models") or {}),
+                        "embed": embed if embed else ep["id"],
+                    }
+                    save_registry(reg)
+                except BaseException as e:
+                    # публикация не доехала: резерв назад, если убирали; staging
+                    # убирает внешний handler
+                    if moved_old:
+                        with contextlib.suppress(OSError):
+                            os.replace(old, final)
+                    if isinstance(e, OSError):  # диск/права — строка, а не traceback
+                        raise RuntimeError(f"публикация индекса не удалась: {e}") from e
+                    raise
+                if moved_old:  # реестр записан — резерв больше не нужен
+                    with contextlib.suppress(OSError):
+                        old.unlink()
     except BaseException:
         _drop_staging(staging)  # активный индекс не тронут: staging уходит целиком
         raise
-    _drop_staging(staging)  # после replace: progress/lock/wal старого staging-пути
+    _drop_staging(staging)  # после replace: progress/lock/wal своего staging-пути
     if progress is not None:
         progress.update(changed=changed, gone=gone, chunks=chunks)
     return entry

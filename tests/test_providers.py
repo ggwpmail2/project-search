@@ -1,4 +1,5 @@
 import json
+import os
 import threading
 import urllib.error
 from pathlib import Path
@@ -565,19 +566,21 @@ def test_reindex_unknown_profile_keeps_registry(tmp_path, monkeypatch, project):
 
 
 def test_reindex_active_profile_via_staging(tmp_path, monkeypatch, project):
-    # reindex в уже активный профиль обязан работать: сборка идёт в .building,
-    # затем атомарная подмена; остатки прошлой сборки убираются до и после
+    # reindex в уже активный профиль обязан работать: сборка идёт в свой
+    # уникальный .building, затем атомарная подмена; чужой staging не трогается
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
     final = ps.db_path(project)
-    Path(str(final) + ".building").write_bytes(b"stale")  # мусор упавшей сборки
+    foreign = Path(str(final) + ".other-process.building")  # параллельный вызов
+    foreign.write_bytes(b"foreign")
     Path(project["root"], "b.md").write_text("новый файл текста", encoding="utf-8")
     out = ps.reindex_project("p", "local-embed")
     assert out["models"]["embed"] == "local-embed"
-    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
-    assert b"stale" not in final.read_bytes()  # подмена реально состоялась
-    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2
+    leftovers = [p for p in (tmp_path / "home").glob("*.building*") if p != foreign]
+    assert leftovers == []  # свой staging убран после успеха
+    assert foreign.exists()  # чужой staging не тронут
+    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2  # swap состоялся
 
 
 def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project):
@@ -587,6 +590,9 @@ def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project)
     ps.update(project)
     active = ps.db_path(project)
     before = active.read_bytes()
+    # staging параллельного (чужого) вызова — наша чистка его не трогает
+    foreign = Path(str(active) + ".other-process.building")
+    foreign.write_bytes(b"foreign")
 
     def _down(*a, **k):
         raise ps.EmbedDown(ps.EMBED_DOWN)
@@ -595,7 +601,9 @@ def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project)
     with pytest.raises(ps.EmbedDown):
         ps.reindex_project("p", "local-embed")
     assert active.read_bytes() == before  # активный индекс не тронут
-    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
+    leftovers = [p for p in (tmp_path / "home").glob("*.building*") if p != foreign]
+    assert leftovers == []  # свой staging убран
+    assert foreign.exists()  # чужой staging пережил нашу ошибку
     assert "models" not in ps.load_registry()["p"]
 
 
@@ -636,7 +644,10 @@ def test_reindex_without_embed_refreshes_active(tmp_path, monkeypatch, project):
     assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2
 
 
-def test_reindex_aborts_if_profile_changed_during_build(tmp_path, monkeypatch, project):
+@pytest.mark.parametrize("field,value", [("model", "other"), ("type", "rerank")])
+def test_reindex_aborts_if_profile_changed_during_build(
+    tmp_path, monkeypatch, project, field, value
+):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
@@ -645,7 +656,7 @@ def test_reindex_aborts_if_profile_changed_during_build(tmp_path, monkeypatch, p
     def update_then_edit(cfg, progress=None, log=lambda *a: None, profile=None):
         out = real_update(cfg, progress, log, profile=profile)
         prov = ps.load_providers()  # конкурентная правка профиля во время сборки
-        prov["e2"]["model"] = "other"
+        prov["e2"][field] = value
         ps.save_providers(prov)
         return out
 
@@ -732,6 +743,8 @@ def test_redact_url_at_in_password_and_malformed():
     assert ps._redact_url("0") == "0"
     # некорректный URL: не показываем сырым (в нём могут быть неотделённые креды)
     assert ps._redact_url("http://[bad/v1") == "<некорректный url>"
+    # битая схема: authority нет, creds уехали в path — тоже не сырым
+    assert ps._redact_url("https:/user:pass@host/v1") == "<некорректный url>"
 
 
 def test_add_provider_rejects_at_password_and_malformed(tmp_path, monkeypatch):
@@ -766,3 +779,98 @@ def test_empty_embed_publishes_resolved_id(tmp_path, monkeypatch, project):
     ps.reindex_project("p", "")
     assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
     assert not list((tmp_path / "home").glob("*.building*"))
+
+
+# --- ревью Task 2 (3): уникальный staging, lock публикации, откат .old ---
+
+
+def test_staging_paths_unique_and_cleanup_own_only(tmp_path):
+    final = tmp_path / "abc123.db"
+    a, b = ps._staging_path(final), ps._staging_path(final)
+    assert a != b and a.parent == final.parent and a.name.endswith(".building")
+    foreign = tmp_path / "abc123.db.other-process.building"
+    foreign.write_bytes(b"foreign")
+    a.write_bytes(b"mine")
+    ps._drop_staging(a)
+    assert not a.exists()  # своё убрано
+    assert foreign.exists()  # чужой staging не тронут
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock работает по-другому на Windows")
+def test_publication_holds_final_index_lock(tmp_path, monkeypatch, project):
+    # swap+save обязаны идти под тем же per-index lock, что и update: иначе
+    # index мог бы держать final/WAL открытыми во время os.replace
+    import fcntl
+
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    final = ps.db_path({**project, "models": {"embed": "e2"}})
+    lock_path = ps.cache_dir() / (final.name + ".lock")
+    held = []
+    real_save = ps.save_registry
+
+    def spy_save(reg):
+        # другой fd того же процесса не берёт flock (описания независимы):
+        # EWOULDBLOCK = публикация под финальным lock
+        with open(lock_path, "a", encoding="utf-8") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                held.append(True)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                held.append(False)
+        return real_save(reg)
+
+    monkeypatch.setattr(ps, "save_registry", spy_save)
+    ps.reindex_project("p", "e2")
+    assert held == [True]  # save_registry вызван ровно под занятым финальным lock
+
+
+def test_registry_save_failure_restores_old_index(tmp_path, monkeypatch, project):
+    # сбой записи реестра после swap: старый индекс возвращается из .old,
+    # мусора (.old/.building) не остаётся, реестр не переключён
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    active = ps.db_path(project)
+    before = active.read_bytes()
+
+    def boom(reg):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ps, "save_registry", boom)
+    with pytest.raises(RuntimeError, match="удалась"):
+        ps.reindex_project("p", "local-embed")
+    assert active.read_bytes() == before  # резерв вернулся байт-в-байт
+    home = tmp_path / "home"
+    assert not list(home.glob("*.building*")) and not list(home.glob("*.old"))
+    assert "models" not in ps.load_registry()["p"]  # save падал — записи не было
+
+
+def test_add_provider_rejects_bad_scheme_and_host(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    for bad in (
+        "https:/user:pass@host/v1",  # битая схема: authority нет, креды в path
+        "ftp://host/v1",  # не http(s)
+        "http:///v1",  # хоста нет
+    ):
+        with pytest.raises(SystemExit, match="api_key_env"):
+            ps.add_provider("m", "embed", bad)
+    assert "m" not in ps.load_providers()
+    # через CLI — отказ без эхо самого url
+    with pytest.raises(SystemExit) as e:
+        ps.main(
+            [
+                "providers",
+                "add",
+                "m",
+                "--type",
+                "embed",
+                "--url",
+                "https:/user:pass@host/v1",
+            ]
+        )
+    assert "pass@" not in str(e.value) and "user:" not in str(e.value)
