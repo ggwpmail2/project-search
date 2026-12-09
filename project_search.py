@@ -1322,6 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("serve", help="локальный JSON API (127.0.0.1)")
     s.add_argument("--port", type=int, default=8765)
     sub.add_parser("selftest", help="самопроверка движка")
+    sub.add_parser("mcp", help="запустить MCP-сервер (stdio)")
     args = p.parse_args(argv)
     try:
         if args.cmd == "add":
@@ -1345,6 +1346,14 @@ def main(argv: list[str] | None = None) -> int:
                 make_server(args.port).serve_forever()
             except KeyboardInterrupt:
                 pass
+        elif args.cmd == "mcp":
+            import mcp_server
+
+            try:
+                mcp_server.serve()
+            except KeyboardInterrupt:
+                pass
+            return 0
         else:
             selftest()
     except EmbedDown as e:

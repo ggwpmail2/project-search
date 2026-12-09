@@ -18,6 +18,15 @@ def test_add_and_search_cli(tmp_path, monkeypatch, capsys):
     assert "p" in ps.load_registry()
 
 
+def test_mcp_command_dispatch(monkeypatch):
+    import mcp_server
+
+    called = []
+    monkeypatch.setattr(mcp_server, "serve", lambda: called.append(True))
+    assert ps.main(["mcp"]) == 0
+    assert called == [True]
+
+
 def test_selftest_runs(capsys):
     ps.selftest()
     assert "ok" in capsys.readouterr().out

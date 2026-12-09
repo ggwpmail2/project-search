@@ -31,6 +31,46 @@
 
 [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Claude Desktop MCP](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop) · [OpenCode MCP](https://opencode.ai/docs/mcp-servers)
 
+## MCP
+
+Запуск: `python mcp_server.py` (или `project_search.py mcp`) по stdio. Инструмент —
+`project_recall(query, project?, kind?, path?, k?)`. Проект берётся по текущей папке
+клиента либо передаётся явно в `project`; при неоднозначности возвращается список
+доступных id.
+
+`<repo>` — путь к этому репозиторию (например `~/dev/ai/textsearch/project-search`).
+
+**OpenCode** — `opencode.json`:
+
+```json
+{
+  "mcp": {
+    "project-search": {
+      "type": "local",
+      "command": [
+        "uv",
+        "run",
+        "--project",
+        "<repo>",
+        "python",
+        "<repo>/mcp_server.py"
+      ],
+      "enabled": true
+    }
+  }
+}
+```
+
+**Claude Code** — одной командой:
+
+```bash
+claude mcp add project-search -- uv run --project <repo> python <repo>/mcp_server.py
+```
+
+**Claude Desktop** — тот же command в настройках MCP приложения
+(Settings → Developer → Edit MCP Config, ключ `command`/`args`). Пакет `.mcpb`
+для установки одним файлом — позже (Этап 5).
+
 ## Модели
 
 - Эмбеддинги и реранкер настраиваются отдельно от модели агента. Начать с локального llama.cpp и одного облачного OpenAI-совместимого API для эмбеддингов. Для реранкера предусмотреть отдельный локальный или облачный endpoint и возможность отключения.
