@@ -27,15 +27,27 @@
 | Claude Desktop         | Локальный MCP из настроек приложения, пакет `.mcpb` для удобной установки |
 | OpenCode CLI и Desktop | MCP в конфигурации сервера OpenCode, которым пользуется клиент            |
 
-Локальные клиенты запускают небольшой MCP-процесс по stdio. Он передаёт запросы общему сервису. Отдельный плагин OpenCode можно добавить для передачи контекста редактора. Streamable HTTP пригодится для отдельного хоста.
+Локальные клиенты запускают небольшой MCP-процесс по stdio. Адаптер (`mcp_server.py`) запускает движок в том же процессе — общий сервис (`serve`) для этого не нужен. Отдельный плагин OpenCode можно добавить для передачи контекста редактора. Streamable HTTP пригодится для отдельного хоста.
 
 [Codex MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli) · [Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Claude Desktop MCP](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop) · [OpenCode MCP](https://opencode.ai/docs/mcp-servers)
 
 ## MCP
 
+Адаптер (`mcp_server.py`) запускает движок **в том же процессе** — поднимать
+общий сервис (`./project-search serve`) для MCP не нужно. Инструмент —
+`project_recall(query, project?, kind?, path?, k?)`, только чтение: поиск не
+создаёт и не обновляет индекс.
+
+Перед запуском зарегистрируй проект и собери индекс, а также подними сервер
+эмбеддингов (`:8086`); реранкер (`:8087`) опционален:
+
+```bash
+./project-search add --id p --root /path/to/project --kind code --kind text
+./project-search index p
+```
+
 Запуск: `./project-search mcp` по stdio (`project_search.py` не исполняемый;
 эквивалент — `uv run python project_search.py mcp` или `uv run python mcp_server.py`).
-Инструмент — `project_recall(query, project?, kind?, path?, k?)`.
 
 Если `project` не передан, проект определяется по рабочей папке **процесса
 MCP-сервера** (`os.getcwd()`), а не по папке клиента. Когда сервер запущен вне
@@ -102,6 +114,10 @@ claude mcp add project-search -- uv run --project "$REPO" python "$REPO/mcp_serv
 ```
 
 Пакет `.mcpb` для установки одним файлом — позже (Этап 5).
+
+Если приложение не находит `uv` (например, он в `~/.local/bin` или под
+менеджером версий), подставь в `command` абсолютный путь — `which uv`. После
+правки конфигурации перезапусти приложение.
 
 ## Модели
 

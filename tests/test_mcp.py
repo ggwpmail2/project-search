@@ -1,7 +1,15 @@
 import shutil
 
+import pytest
+
 import mcp_server
 import project_search as ps
+
+
+@pytest.fixture(autouse=True)
+def no_rerank(monkeypatch):
+    # recall не должен трогать живой реранкер
+    monkeypatch.setattr(ps, "RERANK_URL", "0")
 
 
 def test_recall_by_project_id(project):
@@ -46,3 +54,34 @@ def test_recall_unknown_kind(project):
     ps.save_registry({"p": project})
     out = mcp_server.recall("текст", project="p", kind="bogus")
     assert "bogus" in out and "code" in out and "wiki" in out
+
+
+def test_recall_unindexed_project_is_readonly(project):
+    ps.save_registry({"p": project})  # зарегистрирован, но НЕ проиндексирован
+    out = mcp_server.recall("текст", project="p")
+    assert "Индекс ещё не создан" in out
+    assert not ps.db_path(project).exists()  # recall не создал БД/индекс
+
+
+def test_recall_ambiguous_cwd_lists_all_ids(project, tmp_path, monkeypatch):
+    alpha = {**project, "id": "alpha"}
+    beta = {**project, "id": "beta"}
+    gamma_root = tmp_path / "other"
+    gamma_root.mkdir()
+    gamma = ps.default_config("gamma", str(gamma_root), ["text"])
+    ps.save_registry({"alpha": alpha, "beta": beta, "gamma": gamma})
+    monkeypatch.chdir(project["root"])
+    out = mcp_server.recall("текст")
+    assert (
+        "alpha" in out and "beta" in out and "gamma" in out
+    )  # совпавшие + полный список
+
+
+def test_recall_relative_home_dead_cwd(project, tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", "rel-home")  # относительный кеш
+    monkeypatch.chdir(tmp_path)
+    ps.save_registry({"alpha": project})
+    monkeypatch.chdir(project["root"])
+    shutil.rmtree(project["root"])
+    out = mcp_server.recall("текст")
+    assert "Не удалось определить проект" in out

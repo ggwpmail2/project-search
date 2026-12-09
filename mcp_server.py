@@ -1,10 +1,24 @@
-"""MCP-сервер (stdio) поверх движка project_search: один инструмент project_recall."""
+"""MCP-сервер (stdio) поверх движка project_search: один инструмент project_recall (только чтение)."""
+
+import os
 
 import project_search as ps
 
 
+# Резолвим относительный кеш один раз на старте, пока cwd жив: позже os.getcwd()
+# падает (cwd удалён), а load_registry должен читаться по абсолютному пути.
+_home = os.environ.get("PROJECT_SEARCH_HOME")
+if _home:
+    os.environ["PROJECT_SEARCH_HOME"] = os.path.realpath(_home)
+
+
 def _resolve(project):
-    reg = ps.load_registry()
+    try:
+        reg = ps.load_registry()
+    except (
+        FileNotFoundError
+    ):  # относительный PROJECT_SEARCH_HOME + удалён cwd — кеш недоступен
+        reg = {}
     if project:
         cfg = reg.get(project)
         if cfg is None:
@@ -13,7 +27,13 @@ def _resolve(project):
     try:
         return ps.resolve_project(None, reg=reg)
     except SystemExit as e:
-        return str(e) or f"Укажи project. Доступны: {', '.join(sorted(reg))}."
+        msg = str(e)
+        if not msg:
+            return f"Укажи project. Доступны: {', '.join(sorted(reg)) or '—'}."
+        # неоднозначный проект: сохраняем объяснение (совпавшие id) и дописываем полный список
+        if "Доступны" not in msg:
+            msg += f" Доступны: {', '.join(sorted(reg)) or '—'}."
+        return msg
     except FileNotFoundError:  # cwd удалён после запуска сервера — os.getcwd() падает
         return f"Не удалось определить проект по текущей папке. Доступны: {', '.join(sorted(reg)) or '—'}."
 
@@ -24,7 +44,13 @@ def _search(project, query, kind, path, k):
     cfg = _resolve(project)
     if isinstance(cfg, str):
         return cfg
-    return ps.fmt(*ps.Index(cfg).search(query, k=k, kind=kind, path=path))
+    idx = ps.Index(cfg, readonly=True)  # recall не создаёт/не обновляет индекс
+    try:
+        notes, hits = idx.search(query, k=k, kind=kind, path=path, refresh=False)
+    finally:
+        if idx.db is not None:
+            idx.db.close()
+    return ps.fmt(notes, hits)
 
 
 def recall(
