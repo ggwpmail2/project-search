@@ -52,6 +52,11 @@ def _redact_url(url: str) -> str:
         return "<некорректный url>"
 
 
+def _public_provider_url(url: str) -> str:
+    # Query и fragment могут содержать ключи; панели достаточно адреса и пути.
+    return _redact_url(url).split("?", 1)[0].split("#", 1)[0]
+
+
 EMBED_URL = os.environ.get(
     "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
 )
@@ -995,8 +1000,8 @@ def db_path(cfg: dict, profile: dict | None = None) -> Path:
     if pointer := cfg.get("db"):
         # указатель действует, только пока эндпоинт отдаёт ту же модель, что и
         # при сборке (db_model): смена модели на том же профиле — иначе векторы
-        # разных моделей смешались бы в одном индексе
-        if cfg.get("db_model") == model_id(ep):
+        # разных моделей смешались бы. Старые указатели могли не записать db_model.
+        if "db_model" not in cfg or cfg["db_model"] == model_id(ep):
             return Path(pointer)
     return cache_dir() / (_index_key(cfg, ep) + ".db")
 
@@ -1387,7 +1392,7 @@ class Index:
                     fused[i] = fused.get(i, 0) + FTS_WEIGHT / (RRF_K + rank)
         return fused
 
-    def search(self, query, k=8, kind="auto", path="", refresh=True):
+    def search(self, query, k=8, kind="auto", path="", refresh=True, transfers=None):
         if (
             self.db is None
         ):  # индекс ещё не создан (режим readonly) — пустой ответ без записи
@@ -1397,11 +1402,11 @@ class Index:
         # read-snapshot: matrix и FTS читают одно committed состояние (WAL) на одном соединении
         self.db.execute("begin")
         try:
-            return self._search(query, k, kind, path)
+            return self._search(query, k, kind, path, transfers)
         finally:
             self.db.execute("commit")
 
-    def _search(self, query, k, kind, path):
+    def _search(self, query, k, kind, path, transfers):
         rows, mat = self.matrix()
         notes = []
         if self.progress["total"]:
@@ -1414,9 +1419,15 @@ class Index:
         if not rows:
             return notes, []
         prefix = embed_prefix(kind) if kind != "auto" else "task: search result | "
-        scores = (
-            mat @ embed([f"{prefix}query: {query}"], provider_for(self.cfg, "embed"))[0]
-        )
+        ep = provider_for(self.cfg, "embed")
+        embed_query = f"{prefix}query: {query}"
+        if transfers is not None:
+            transfers["embed"] = {
+                "url": _public_provider_url(ep["url"]),
+                "model": ep["model"],
+                "query": embed_query,
+            }
+        scores = mat @ embed([embed_query], ep)[0]
         order = np.argsort(-scores)
         in_rows = {r[1] for r in rows}
         kinds = [kind] if kind != "auto" else [x for x in KINDS if x in in_rows]
@@ -1433,14 +1444,17 @@ class Index:
         # не должны уезжать никуда (иначе rerank(None) ушёл бы в env-эндпоинт)
         rp = provider_for(self.cfg, "rerank")
         if rp is not None:
-            new = rerank(
-                query,
-                [
-                    f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}"
-                    for i in top
-                ],
-                rp,
-            )
+            snippets = [
+                f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}" for i in top
+            ]
+            new = rerank(query, snippets, rp)
+            if transfers is not None:
+                transfers["rerank"] = {
+                    "url": _public_provider_url(rp["url"]),
+                    "model": rp["model"],
+                    "query": query,
+                    "snippets": snippets,
+                }
             if new is not None:
                 ranked = [top[j] for j in new] + ranked[RERANK_N:]
         hits, per = [], {}
@@ -1466,7 +1480,7 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
     return "\n\n".join(notes + out) or "Ничего не найдено."
 
 
-# --- статистика и JSON API для панели (только loopback, только чтение) ---
+# --- статистика и JSON API для панели (только loopback) ---
 
 
 def stats(cfg: dict) -> dict:
@@ -1553,26 +1567,91 @@ def graph(cfg: dict) -> dict:
     return {"nodes": [], "edges": []}  # форма под граф связей с Этапа 4
 
 
+def _assigned_profile(cfg: dict, kind: str) -> str | None:
+    selected = (cfg.get("models") or {}).get(kind)
+    if kind == "rerank" and selected in ("", "0"):
+        return None
+    return selected or f"local-{kind}"
+
+
+def _assigned_models(cfg: dict) -> dict:
+    rerank_id = _assigned_profile(cfg, "rerank")
+    if (cfg.get("models") or {}).get("rerank") is None and provider_for(
+        cfg, "rerank"
+    ) is None:
+        rerank_id = None
+    return {"embed": _assigned_profile(cfg, "embed"), "rerank": rerank_id}
+
+
+def _projects_using(pid: str, registry: dict) -> list[str]:
+    return sorted(
+        project
+        for project, cfg in registry.items()
+        if pid in (_assigned_profile(cfg, "embed"), _assigned_profile(cfg, "rerank"))
+    )
+
+
+def _provider_status(profile: dict, projects: list[str]) -> dict:
+    row = {key: profile[key] for key in ("id", "type", "model", "timeout")}
+    row.update(
+        url=_public_provider_url(profile["url"]), available=False, projects=projects
+    )
+    if profile["url"] in ("", "0"):
+        row["error"] = "Отключён"
+        return row
+    try:
+        provider_secret(profile)
+    except RuntimeError as e:
+        row["error"] = str(e)
+        return row
+    try:
+        if profile["type"] == "embed":
+            _probe_model(profile, timeout=min(5, profile["timeout"]))
+        elif (
+            rerank("ping", ["ping"], {**profile, "timeout": min(5, profile["timeout"])})
+            is None
+        ):
+            raise RuntimeError("rerank ping")
+    except (Exception, SystemExit) as e:
+        cause = e.__cause__
+        row["error"] = (
+            f"HTTP {cause.code}"
+            if isinstance(cause, urllib.error.HTTPError)
+            else "Провайдер не отвечает или вернул некорректный ответ"
+        )
+    else:
+        row["available"] = True
+    return row
+
+
 class _ApiHandler(BaseHTTPRequestHandler):
     def log_message(self, *a) -> None:  # тишина в консоли serve
         pass
 
-    def _send(self, code: int, ctype: str, body: bytes) -> None:
+    def _send(self, code: int, ctype: str, body: bytes, *, no_store=False) -> None:
         self.send_response(code)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(body)))
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code: int = 200) -> None:
+    def _json(self, obj, code: int = 200, *, no_store=False) -> None:
         self._send(
             code,
             "application/json; charset=utf-8",
             json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            no_store=no_store,
         )
 
     def _cfg(self, qs: dict) -> dict:
         return resolve_project(qs.get("project", [""])[0] or None)
+
+    def _project(self, pid) -> dict:
+        if not isinstance(pid, str) or not pid.strip():
+            raise SystemExit("Нужен id проекта")
+        return resolve_project(pid)
 
     def _authorized_host(self) -> bool:
         # DNS-rebinding: принимаем только loopback-хост и наш порт, иначе 403 до диспатча
@@ -1591,9 +1670,15 @@ class _ApiHandler(BaseHTTPRequestHandler):
         if not self._authorized_host():
             self._json({"error": "недопустимый Host"}, 403)
             return
-        u = urllib.parse.urlparse(self.path)
-        qs = urllib.parse.parse_qs(u.query)
+        hide_error_details = False
         try:
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            hide_error_details = u.path in (
+                "/api/providers",
+                "/api/model",
+                "/api/reindex",
+            ) or (u.path == "/api/search" and qs.get("preview") == ["1"])
             if u.path == "/":
                 self._static("panel.html", "text/html; charset=utf-8")
             elif u.path == "/panel.js":
@@ -1609,12 +1694,164 @@ class _ApiHandler(BaseHTTPRequestHandler):
                     self._json(
                         graph(None)
                     )  # без/неизвестного проекта — пустая форма (200)
+            elif u.path == "/api/providers":
+                profiles, registry = load_providers(), load_registry()
+                self._json(
+                    {
+                        "providers": [
+                            _provider_status(profile, _projects_using(pid, registry))
+                            for pid, profile in sorted(profiles.items())
+                        ]
+                    },
+                    no_store=True,
+                )
+            elif u.path in ("/api/model", "/api/reindex"):
+                cfg = self._project(qs.get("project", [""])[0])
+                if u.path == "/api/model":
+                    self._json(_assigned_models(cfg), no_store=True)
+                else:
+                    self._json(self._reindex_status(cfg["id"]), no_store=True)
             else:
                 self._json({"error": f"нет пути: {u.path}"}, 404)
         except SystemExit as e:  # unknown project / не резолвится из cwd
             self._json({"error": str(e)}, 400)
         except Exception as e:  # EmbedDown, битый БД-файл — ответ, а не обрыв
-            self._json({"error": str(e)}, 500)
+            self._json({"error": "Ошибка API" if hide_error_details else str(e)}, 500)
+
+    def _body(self) -> dict:
+        lengths = self.headers.get_all("Content-Length", [])
+        if (
+            len(lengths) != 1
+            or self.headers.get("Transfer-Encoding")
+            or not re.fullmatch(r"[0-9]{1,10}", lengths[0])
+        ):
+            raise RuntimeError("Нужен Content-Length для JSON")
+        size = int(lengths[0])
+        if not 0 < size <= 65536:
+            raise RuntimeError("Размер JSON должен быть от 1 до 65536 байт")
+        self.connection.settimeout(5)
+        raw = self.rfile.read(size)
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise RuntimeError("Некорректный JSON") from None
+        if len(raw) != size or not isinstance(body, dict):
+            raise RuntimeError("Ожидается объект JSON")
+        return body
+
+    def do_POST(self) -> None:
+        if not self._authorized_host():
+            self._json({"error": "недопустимый Host"}, 403)
+            return
+        if (
+            len(self.headers.get_all("Content-Type", [])) != 1
+            or self.headers.get_content_type() != "application/json"
+        ):
+            self._json({"error": "Нужен Content-Type: application/json"}, 415)
+            return
+        try:
+            path = urllib.parse.urlparse(self.path).path
+            if self.command == "POST" and path == "/api/providers":
+                self._add_provider(self._body())
+            elif self.command == "DELETE" and path.startswith("/api/providers/"):
+                self._delete_provider(
+                    urllib.parse.unquote(path.removeprefix("/api/providers/"))
+                )
+            elif (self.command, path) in (
+                ("PUT", "/api/model"),
+                ("POST", "/api/reindex"),
+            ):
+                self._change_model(self._body())
+            else:
+                self._json({"error": "Нет такого пути"}, 404)
+        except (RuntimeError, SystemExit) as e:
+            self._json({"error": str(e)}, 400)
+        except Exception:
+            self._json({"error": "Ошибка API"}, 500)
+
+    do_PUT = do_DELETE = do_POST
+
+    def _add_provider(self, body: dict) -> None:
+        for field in ("id", "type", "url", "model", "api_key_env"):
+            if not isinstance(body.get(field, ""), str):
+                raise RuntimeError(f"Поле '{field}' должно быть строкой")
+        timeout = body.get("timeout")
+        if isinstance(timeout, float) and not math.isfinite(timeout):
+            raise RuntimeError("Таймаут должен быть конечным числом")
+        p = add_provider(
+            body.get("id"),
+            body.get("type"),
+            body.get("url"),
+            body.get("model", ""),
+            body.get("api_key_env", ""),
+            timeout,
+        )
+        self._json({"id": p["id"]}, 201)
+
+    def _delete_provider(self, pid: str) -> None:
+        with _registry_lock():
+            exists = pid in load_providers()
+            projects = _projects_using(pid, load_registry()) if exists else []
+            if exists and not projects:
+                remove_provider(pid)
+        if not exists:
+            self._json({"error": "Провайдер не найден"}, 404)
+        elif projects:
+            self._json(
+                {"error": "Провайдер используется проектами", "projects": projects},
+                409,
+            )
+        else:
+            self.send_response(204)
+            self.end_headers()
+
+    def _reindex_status(self, pid: str) -> dict:
+        idle = {"running": False, "done": 0, "total": 0, "error": None}
+        job = self.server.reindex_jobs.get(pid, idle).copy()
+        return {key: job[key] for key in idle}
+
+    def _change_model(self, body: dict) -> None:
+        embed, rerank_id = body.get("embed"), body.get("rerank")
+        for field in ("embed", "rerank"):
+            if field in body and not isinstance(body[field], str):
+                raise RuntimeError(f"Поле '{field}' должно быть строкой")
+        with self.server.reindex_lock:
+            cfg = self._project(body.get("project"))
+            pid = cfg["id"]
+            if self._reindex_status(pid)["running"] and (
+                self.command == "POST" or embed is not None
+            ):
+                response, code = {"error": "Проект уже переиндексируется"}, 409
+            elif self.command == "PUT":
+                cfg = set_project_models(pid, embed=embed, rerank=rerank_id)
+                response, code = _assigned_models(cfg), 200
+            else:
+                # Для панели переиндексация всегда строит новый файл. Без embed
+                # цель — текущий профиль; ошибка сборки не затрагивает активный индекс.
+                if embed is None:
+                    embed = _assigned_profile(cfg, "embed")
+                embed = embed or "local-embed"
+                provider_for({"models": {"embed": embed}}, "embed")
+                job = {"running": True, "done": 0, "total": 0, "error": None}
+                thread = threading.Thread(
+                    target=self._run_reindex, args=(pid, embed, job), daemon=True
+                )
+                thread.start()
+                self.server.reindex_jobs[pid] = job
+                response, code = {"project": pid}, 202
+        self._json(response, code)
+
+    def _run_reindex(self, pid: str, embed: str | None, job: dict) -> None:
+        error = None
+        try:
+            reindex_project(pid, embed=embed, progress=job)
+        except EmbedDown:
+            error = "Сервер эмбеддингов не отвечает"
+        except (Exception, SystemExit):
+            error = "Переиндексация не удалась"
+        finally:
+            with self.server.reindex_lock:
+                job.update(running=False, error=error)
 
     def _search(self, qs: dict) -> None:
         if not (q := qs.get("q", [""])[0]):
@@ -1631,21 +1868,29 @@ class _ApiHandler(BaseHTTPRequestHandler):
             return
         cfg = self._cfg(qs)
         idx = Index(cfg, readonly=True)  # локальная переменная: API не хранит Index-ы
+        transfers = {} if qs.get("preview") == ["1"] else None
         try:
             notes, hits = idx.search(
                 q,
                 kind=kind,
                 path=qs.get("path", [""])[0],
                 refresh=False,  # GET не запускает индексацию и не пишет в БД
+                transfers=transfers,
             )
         finally:
             if idx.db is not None:
                 idx.db.close()
-        self._json(hits_json(notes, hits))
+        result = hits_json(notes, hits)
+        if transfers is not None:
+            result["transfers"] = transfers
+        self._json(result, no_store=transfers is not None)
 
 
 def make_server(port: int = 8765) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer(("127.0.0.1", port), _ApiHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", port), _ApiHandler)
+    server.reindex_jobs = {}
+    server.reindex_lock = threading.Lock()
+    return server
 
 
 # --- CLI (адаптировано из textsearch/codesearch) ---
@@ -1799,7 +2044,7 @@ def _log_progress(msg: str) -> None:
     print(msg, end="\r", file=sys.stderr, flush=True)
 
 
-def _probe_model(p: dict) -> str:
+def _probe_model(p: dict, timeout: float = 5) -> str:
     """Свежий GET /models в обход явной model и кэша model_id: providers test
     обязан ходить в сеть и слать ключ, иначе проходит молча при мёртвом сервере.
     Нет ключа → RuntimeError (сообщение про имя env-переменной); сбой сети/ответа →
@@ -1810,9 +2055,12 @@ def _probe_model(p: dict) -> str:
         headers["Authorization"] = f"Bearer {secret}"
     try:
         with urllib.request.urlopen(
-            urllib.request.Request(url, headers=headers), timeout=5
+            urllib.request.Request(url, headers=headers), timeout=timeout
         ) as r:
-            return json.load(r)["data"][0]["id"]
+            mid = json.load(r)["data"][0]["id"]
+            if not isinstance(mid, str) or not mid:
+                raise ValueError("Некорректный id модели")
+            return mid
     except Exception as e:
         raise EmbedDown(_embed_down(p)) from e
 

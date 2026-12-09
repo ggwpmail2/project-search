@@ -61,6 +61,7 @@
     <button data-tab="projects" class="on">Проекты</button>
     <button data-tab="search">Поиск</button>
     <button data-tab="graph">Графы</button>
+    <button data-tab="models">Модели</button>
   </nav>
 
   <section id="tab-projects">
@@ -100,6 +101,41 @@
   <section id="tab-graph" hidden>
     <p>Граф связей проектов появится на Этапе 4.</p>
     <div id="graph" class="meta"></div>
+  </section>
+
+  <section id="tab-models" hidden>
+    <h2>Провайдеры</h2>
+    <button id="check-providers" type="button">Проверить доступность</button>
+    <p id="providers-status" role="status"></p>
+    <table>
+      <thead>
+        <tr>
+          <th>id</th>
+          <th>Тип</th>
+          <th>URL</th>
+          <th>Модель</th>
+          <th>Доступность</th>
+        </tr>
+      </thead>
+      <tbody id="provider-rows"></tbody>
+    </table>
+    <h2>Модели проектов</h2>
+    <p>После смены профиля эмбеддингов соберите индекс для нового профиля.</p>
+    <p id="models-error" class="err" role="status"></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Проект</th>
+          <th>Эмбеддинги</th>
+          <th>Реранкер</th>
+          <th>Индекс</th>
+        </tr>
+      </thead>
+      <tbody id="model-rows"></tbody>
+    </table>
+    <h2>Что передаётся</h2>
+    <p>Данные для провайдеров из последнего поиска в этой вкладке браузера.</p>
+    <pre id="transfers">Выполните поиск, чтобы увидеть его данные.</pre>
   </section>
 
   <script src="panel.js"></script>
