@@ -1,0 +1,229 @@
+"""MCP-сервер через настоящий JSON-RPC по stdio: initialize → tools/list → tools/call.
+
+Тест герметичен: эмбеддинги даёт локальный фейковый OpenAI-совместимый HTTP-сервер,
+сервер запускается подпроцессом и общается только newline-delimited JSON-RPC.
+"""
+
+import contextlib
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+import project_search as ps
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TIMEOUT = 60  # сервер поднимает anyio + импорт numpy: запас нужен большой
+DIM = 64
+
+
+def _vector(text):
+    """Детерминированный вектор: мешок токенов по хешу, L2-нормированный."""
+    v = [0.0] * DIM
+    for tok in re.findall(r"\w+", text.lower(), re.UNICODE):
+        h = int.from_bytes(
+            hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(), "big"
+        )
+        v[h % DIM] += 1.0
+    n = math.sqrt(sum(x * x for x in v))
+    if n == 0:  # безбуквенный вход: нулевой вектор движок отвергает, даём базисный
+        return [1.0] + [0.0] * (DIM - 1)
+    return [x / n for x in v]
+
+
+class _EmbedHandler(BaseHTTPRequestHandler):
+    def _json(self, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            self._json({"object": "list", "data": [{"id": "fake"}]})
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        if not self.path.endswith("/embeddings"):
+            self.send_error(404)
+            return
+        texts = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))))[
+            "input"
+        ]
+        self._json(
+            {
+                "data": [
+                    {"index": i, "embedding": _vector(t)} for i, t in enumerate(texts)
+                ]
+            }
+        )
+
+    def log_message(self, *args):
+        pass  # тишина: иначе логи сервера мешают читать вывод теста
+
+
+@pytest.fixture
+def child_env(tmp_path, monkeypatch):
+    """Фейковые эмбеддинги + зарегистрированный и проиндексированный проект; env для подпроцесса."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
+    # EMBED_URL читается при импорте: правим модуль для своего процесса и env — для ребёнка
+    monkeypatch.setattr(ps, "EMBED_URL", url)
+    monkeypatch.setattr(ps, "RERANK_URL", "0")  # реранкер не трогаем
+    monkeypatch.setattr(ps, "_model", None)  # кэш id модели между тестами
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", home)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
+    ps.update(ps.add_project("p", str(root), ["text"]))
+    yield {
+        **os.environ,
+        "PROJECT_SEARCH_HOME": home,
+        "PROJECT_SEARCH_EMBED_URL": url,
+        "PROJECT_SEARCH_RERANK_URL": "0",
+        "PYTHONIOENCODING": "utf-8",  # кириллица в stdout ребёнка не должна зависеть от локали
+    }
+    srv.shutdown()
+
+
+class RpcClient:
+    """Клиент newline-delimited JSON-RPC: читает stdout до ответа с нужным id."""
+
+    def __init__(self, proc):
+        self.stdin = proc.stdin
+        self.lines = queue.Queue()
+        self.proc = proc
+        self.err = []  # stderr копит отдельный поток: полный pipe остановил бы сервер
+        threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._pump_err, daemon=True).start()
+
+    def _pump(self):
+        for line in self.proc.stdout:
+            self.lines.put(line)
+        self.lines.put(None)  # EOF: сервер умер или закрыл stdout
+
+    def _pump_err(self):
+        self.err.extend(self.proc.stderr)
+
+    def _send(self, msg):
+        self.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        self.stdin.flush()
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+
+    def _parse(self, line):
+        try:  # любая строка stdout — валидный JSON-RPC, никакого шума
+            return json.loads(line)
+        except json.JSONDecodeError as e:
+            pytest.fail(f"шум в stdout MCP-сервера: {line!r} ({e})")
+
+    def call(self, msg_id, method, params=None):
+        msg = {"jsonrpc": "2.0", "id": msg_id, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+        while True:
+            line = self.lines.get(timeout=TIMEOUT)
+            if line is None:
+                pytest.fail(
+                    f"сервер закрыл stdout на {method}: {''.join(self.err)[:2000]}"
+                )
+            got = self._parse(line)
+            if got.get("id") == msg_id:
+                return got
+
+    def drain(self):
+        """Хвост stdout после остановки сервера: он тоже обязан быть только JSON-RPC."""
+        while True:
+            line = self.lines.get(timeout=TIMEOUT)
+            if line is None:
+                return
+            self._parse(line)
+
+
+def _stop(proc):
+    with contextlib.suppress(OSError):
+        proc.stdin.close()  # штатный выход: сервер на stdio закрывается по EOF и флешит stdout
+    try:
+        proc.wait(10)
+    except (
+        subprocess.TimeoutExpired
+    ):  # висящий на anyio процесс не должен пережить тест
+        proc.terminate()
+        try:
+            proc.wait(TIMEOUT)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(TIMEOUT)
+
+
+def test_stdio_initialize_list_call(child_env):
+    proc = subprocess.Popen(
+        [sys.executable, "mcp_server.py"],
+        cwd=REPO,
+        env=child_env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+    )
+    try:
+        client = RpcClient(proc)
+
+        init = client.call(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"},
+            },
+        )
+        assert "error" not in init, init
+        assert init["result"]["serverInfo"]["name"] == "project-search"
+        assert init["result"]["protocolVersion"]
+        client.notify("notifications/initialized")
+
+        listed = client.call(2, "tools/list")
+        assert "error" not in listed, listed
+        tools = listed["result"]["tools"]
+        assert [t["name"] for t in tools] == ["project_recall"]
+        assert "query" in tools[0]["inputSchema"]["properties"]
+
+        called = client.call(
+            3,
+            "tools/call",
+            {
+                "name": "project_recall",
+                "arguments": {"query": "текст", "project": "p", "k": 3},
+            },
+        )
+        assert "error" not in called, called
+        result = called["result"]
+        assert not result.get("isError"), result
+        text = "\n".join(
+            c["text"] for c in result["content"] if c.get("type") == "text"
+        )
+        assert "a.md" in text and "[text]" in text, text
+    finally:
+        _stop(proc)
+    client.drain()
