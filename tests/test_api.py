@@ -78,6 +78,17 @@ def test_http_endpoints(project):
         srv.server_close()
 
 
+def test_panel_served(project):
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
+        assert "Проекты" in html and "Поиск" in html and "Графы" in html
+    finally:
+        srv.shutdown()
+
+
 def test_http_bad_requests(project):
     ps.save_registry({"p": project})
     srv = ps.make_server(0)

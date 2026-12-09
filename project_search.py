@@ -920,13 +920,12 @@ class _ApiHandler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         try:
-            if u.path == "/":  # заглушка до panel.html с Этапа 7
-                self._send(
-                    200,
-                    "text/html; charset=utf-8",
-                    "<!doctype html><meta charset=utf-8><title>project-search</title>"
-                    "<p>JSON API: /api/projects, /api/search, /api/graph".encode(),
-                )
+            if u.path == "/":
+                panel = Path(__file__).with_name("panel.html")
+                if not panel.exists():
+                    self._json({"error": "panel.html не найден"}, 404)
+                    return
+                self._send(200, "text/html; charset=utf-8", panel.read_bytes())
             elif u.path == "/api/projects":
                 self._json({"projects": all_stats()})
             elif u.path == "/api/search":
