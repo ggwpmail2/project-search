@@ -159,3 +159,17 @@ def test_schema_mismatch_wipes_index_tables(project):
     assert db.execute("select count(*) from files").fetchone()[0] == 0
     assert db.execute("select v from meta where k='schema'").fetchone() == ("1",)
     assert db.execute("select count(*) from meta where k='junk'").fetchone()[0] == 1
+
+
+def test_embed_rejects_infinite_norm(monkeypatch):
+    # [1e30, 0] конечен в float32, но норма переполняется в inf;
+    # деление даёт нулевой вектор — он должен быть отвергнут
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _Resp(
+            {"data": [{"index": 0, "embedding": [1e30, 0.0]}]}
+        ),
+    )
+    with pytest.raises(RuntimeError):
+        ps.embed(["a"])

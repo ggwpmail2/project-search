@@ -419,10 +419,19 @@ def embed(texts, shrink=3):
         [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
         dtype=np.float32,
     )
-    norms = np.linalg.norm(v, axis=1)
-    if not np.all(np.isfinite(v)) or np.any(norms == 0):
+    with np.errstate(over="ignore", invalid="ignore"):
+        norms = np.linalg.norm(v, axis=1)
+        out = v / norms[:, None]
+    # [1e30, 0] конечен, но норма переполняется в inf, а деление даёт нулевой вектор —
+    # ловим обе стадии: исходные нормы и уже нормализованный результат
+    if (
+        not np.all(np.isfinite(v))
+        or np.any(norms == 0)
+        or not np.all(np.isfinite(out))
+        or np.any(np.linalg.norm(out, axis=1) == 0)
+    ):
         raise RuntimeError("сервер эмбеддингов вернул нулевой или некорректный вектор")
-    return v / norms[:, None]
+    return out
 
 
 _model = None
