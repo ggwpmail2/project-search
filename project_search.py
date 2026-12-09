@@ -8,6 +8,7 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,6 +24,17 @@ EMBED_URL = os.environ.get(
 EMBED_DOWN = f"Сервер эмбеддингов не отвечает (PROJECT_SEARCH_EMBED_URL={EMBED_URL}). Запусти сервер эмбеддингов и повтори."
 BATCH = 16
 SCHEMA = 1
+
+POOL = 200  # верхних векторных позиций на вид для RRF
+RRF_K = 10
+FTS_WEIGHT = 0.5
+RERANK_N = 20  # сколько верхних hits гонять через реранкер
+RERANK_CHARS = 1500
+PER_SECTION = 2  # максимум hits на (файл, заголовок)
+SNIPPET = int(os.environ.get("PROJECT_SEARCH_SNIPPET", "1500"))
+RERANK_URL = os.environ.get(
+    "PROJECT_SEARCH_RERANK_URL", "http://127.0.0.1:8087/v1/rerank"
+)
 
 CODE = {
     "exts": [".php", ".js", ".ts", ".vue", ".py", ".go"],
@@ -601,3 +613,158 @@ def update(
         raise
     finally:
         db.close()
+
+
+# --- поиск: вектор + FTS, слияние видов, реранк, вывод (адаптировано из textsearch/codesearch) ---
+
+
+def rerank(query: str, docs: list[str]):
+    """Порядок индексов docs по релевантности или None (выключен/недоступен — молча)."""
+    if not RERANK_URL or RERANK_URL == "0" or not docs:
+        return None
+    req = urllib.request.Request(
+        RERANK_URL,
+        json.dumps({"query": query, "documents": docs}).encode(),
+        {"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            results = json.load(r)["results"]
+    except (urllib.error.URLError, ConnectionError, TimeoutError, KeyError, ValueError):
+        return None
+    return [x["index"] for x in sorted(results, key=lambda x: -x["relevance_score"])]
+
+
+class Index:
+    """Поиск по одному проекту: своё соединение, кэш матрицы, фоновый refresh."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.db = db_for(cfg)
+        self.progress = {"done": 0, "total": 0}
+        self.error = None
+        self.lock = threading.Lock()
+        self.thread = None
+        self.sig = None
+        self.cache = None
+
+    def refresh(self, wait_limit=20):
+        if self.thread and self.thread.is_alive():
+            return
+        changed, gone, _ = changes(self.cfg, self.db)
+        if not changed and not gone:
+            return
+        if len(changed) <= wait_limit:
+            self._run()
+        else:
+            self.progress.update(done=0, total=len(changed))
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def _run(self):
+        with self.lock:
+            try:
+                self.error = None
+                update(self.cfg, self.progress)
+            except EmbedDown as e:
+                self.error = str(e)
+            finally:
+                self.progress["total"] = 0
+
+    def matrix(self):
+        """(rows, mat): rows = (path,kind,l1,l2,head,body), кэш по (count, max(rowid))."""
+        sig = self.db.execute("select count(*), max(rowid) from chunks").fetchone()
+        if sig != self.sig:
+            rows = self.db.execute(
+                "select rowid, path, kind, l1, l2, head, body, vec from chunks"
+            ).fetchall()
+            mat = (
+                np.frombuffer(b"".join(r[7] for r in rows), dtype=np.float32).reshape(
+                    len(rows), -1
+                )
+                if rows
+                else np.zeros((0, 768), np.float32)
+            )
+            self.pos = {r[0]: i for i, r in enumerate(rows)}
+            self.cache, self.sig = ([r[1:7] for r in rows], mat), sig
+        return self.cache
+
+    def _rrf(self, kind, rows, order, query):
+        """RRF вида (позиция матрицы -> вес): топ-POOL векторов вида + лексика bm25."""
+        fused, r = {}, 0
+        for i in order:
+            i = int(i)
+            if rows[i][1] != kind:
+                continue
+            r += 1
+            if r > POOL:
+                break
+            fused[i] = 1 / (RRF_K + r)
+        table = "fts_code" if kind == "code" else "fts_text"
+        q = fts_query_code(query) if kind == "code" else fts_query_text(query)
+        if q:
+            matched = self.db.execute(
+                f"select rowid from {table} where {table} match ? order by bm25({table}) limit ?",
+                (q, POOL),
+            ).fetchall()
+            for rank, (rowid,) in enumerate(matched, 1):
+                i = self.pos.get(rowid)
+                # text и wiki делят fts_text: к виду относим только его строки
+                if i is not None and rows[i][1] == kind:
+                    fused[i] = fused.get(i, 0) + FTS_WEIGHT / (RRF_K + rank)
+        return fused
+
+    def search(self, query, k=8, kind="auto", path=""):
+        self.refresh()
+        rows, mat = self.matrix()
+        notes = []
+        if self.progress["total"]:
+            notes.append(
+                f"Индексация идёт: {self.progress['done']}/{self.progress['total']} файлов, "
+                "результаты могут быть неполными."
+            )
+        if self.error:
+            notes.append(self.error)
+        if not rows:
+            return notes, []
+        prefix = embed_prefix(kind) if kind != "auto" else "task: search result | "
+        scores = mat @ embed([f"{prefix}query: {query}"])[0]
+        order = np.argsort(-scores)
+        in_rows = {r[1] for r in rows}
+        kinds = [kind] if kind != "auto" else [x for x in KINDS if x in in_rows]
+        fused = {}
+        for ckind in kinds:  # auto: суммы RRF всех present-видов, явный — только свой
+            for i, v in self._rrf(ckind, rows, order, query).items():
+                fused[i] = fused.get(i, 0) + v
+        if not fused:
+            return notes, []
+        ranked = sorted(fused, key=fused.get, reverse=True)
+        ranked = [i for i in ranked if not path or path in rows[i][0]]
+        top = ranked[:RERANK_N]
+        new = rerank(
+            query,
+            [f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}" for i in top],
+        )
+        if new is not None:
+            ranked = [top[j] for j in new] + ranked[RERANK_N:]
+        hits, per = [], {}
+        for i in ranked:
+            key = (rows[i][0], rows[i][4])  # у кода head "" → кап на файл
+            if per.get(key, 0) >= PER_SECTION:
+                continue
+            per[key] = per.get(key, 0) + 1
+            p, ckind, l1, l2, head, body = rows[i]
+            hits.append((float(scores[i]), ckind, p, l1, l2, head, body))
+            if len(hits) >= k:
+                break
+        return notes, hits
+
+
+def fmt(notes: list[str], hits: list[tuple]) -> str:
+    out = [
+        f"{p}:{a}-{b}  [{kind}]"
+        + (f"  [{head}]" if head else "")
+        + f"  score {s:.3f}\n{body[:SNIPPET]}"
+        for s, kind, p, a, b, head, body in hits
+    ]
+    return "\n\n".join(notes + out) or "Ничего не найдено."
