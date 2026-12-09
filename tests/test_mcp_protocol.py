@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -73,30 +74,48 @@ class _EmbedHandler(BaseHTTPRequestHandler):
         pass  # тишина: иначе логи сервера мешают читать вывод теста
 
 
+def _stop_embed(srv):
+    srv.shutdown()  # остановить serve_forever
+    srv.server_close()  # освободить слушающий сокет
+
+
 @pytest.fixture
 def child_env(tmp_path, monkeypatch):
     """Фейковые эмбеддинги + зарегистрированный и проиндексированный проект; env для подпроцесса."""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
-    # EMBED_URL читается при импорте: правим модуль для своего процесса и env — для ребёнка
-    monkeypatch.setattr(ps, "EMBED_URL", url)
-    monkeypatch.setattr(ps, "RERANK_URL", "0")  # реранкер не трогаем
-    monkeypatch.setattr(ps, "_model", None)  # кэш id модели между тестами
-    home = str(tmp_path / "home")
-    monkeypatch.setenv("PROJECT_SEARCH_HOME", home)
-    root = tmp_path / "proj"
-    root.mkdir()
-    (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
-    ps.update(ps.add_project("p", str(root), ["text"]))
-    yield {
-        **os.environ,
-        "PROJECT_SEARCH_HOME": home,
-        "PROJECT_SEARCH_EMBED_URL": url,
-        "PROJECT_SEARCH_RERANK_URL": "0",
-        "PYTHONIOENCODING": "utf-8",  # кириллица в stdout ребёнка не должна зависеть от локали
-    }
-    srv.shutdown()
+    try:
+        # EMBED_URL читается при импорте: правим модуль для своего процесса и env — для ребёнка
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
+        monkeypatch.setattr(ps, "EMBED_URL", url)
+        monkeypatch.setattr(ps, "RERANK_URL", "0")  # реранкер не трогаем
+        monkeypatch.setattr(ps, "_model", None)  # кэш id модели между тестами
+        for var in (
+            "no_proxy",
+            "NO_PROXY",
+        ):  # прокси из окружения не должен уводить loopback-вызовы эмбеддингов наружу
+            hosts = {h.strip() for h in os.environ.get(var, "").split(",") if h.strip()}
+            monkeypatch.setenv(
+                var, ",".join(sorted(hosts | {"127.0.0.1", "localhost"}))
+            )
+        home = str(tmp_path / "home")
+        monkeypatch.setenv("PROJECT_SEARCH_HOME", home)
+        root = tmp_path / "proj"
+        root.mkdir()
+        (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
+        env = {
+            **os.environ,
+            "PROJECT_SEARCH_HOME": home,
+            "PROJECT_SEARCH_EMBED_URL": url,
+            "PROJECT_SEARCH_RERANK_URL": "0",
+            "PYTHONIOENCODING": "utf-8",  # кириллица в stdout ребёнка не должна зависеть от локали
+        }
+        ps.update(ps.add_project("p", str(root), ["text"]))
+    except BaseException:  # упавший setup не оставляет висящий слушатель
+        _stop_embed(srv)
+        raise
+    yield env
+    _stop_embed(srv)
 
 
 class RpcClient:
@@ -129,30 +148,49 @@ class RpcClient:
         self._send(msg)
 
     def _parse(self, line):
-        try:  # любая строка stdout — валидный JSON-RPC, никакого шума
-            return json.loads(line)
+        """Строка stdout — только JSON-RPC 2.0, иначе это шум."""
+        try:
+            got = json.loads(line)
         except json.JSONDecodeError as e:
             pytest.fail(f"шум в stdout MCP-сервера: {line!r} ({e})")
+        if not isinstance(got, dict) or got.get("jsonrpc") != "2.0":
+            pytest.fail(f"не JSON-RPC 2.0 в stdout MCP-сервера: {line!r}")
+        if "method" in got:  # уведомление (или запрос) сервера
+            return got
+        if "id" not in got or ("result" not in got and "error" not in got):
+            pytest.fail(f"ответ без id и result/error: {line!r}")
+        return got
+
+    def _line(self, deadline, what):
+        """Один абсолютный дедлайн на запрос: болтливый сервер не продлевает ожидание."""
+        try:
+            return self.lines.get(timeout=max(deadline - time.monotonic(), 0.001))
+        except queue.Empty:
+            pytest.fail(
+                f"сервер не ответил ({what}) за {TIMEOUT} с: {''.join(self.err)[:2000]}"
+            )
 
     def call(self, msg_id, method, params=None):
         msg = {"jsonrpc": "2.0", "id": msg_id, "method": method}
         if params is not None:
             msg["params"] = params
         self._send(msg)
+        deadline = time.monotonic() + TIMEOUT
         while True:
-            line = self.lines.get(timeout=TIMEOUT)
+            line = self._line(deadline, method)
             if line is None:
                 pytest.fail(
                     f"сервер закрыл stdout на {method}: {''.join(self.err)[:2000]}"
                 )
             got = self._parse(line)
-            if got.get("id") == msg_id:
+            if got.get("id") == msg_id and "method" not in got:
                 return got
 
     def drain(self):
         """Хвост stdout после остановки сервера: он тоже обязан быть только JSON-RPC."""
+        deadline = time.monotonic() + TIMEOUT
         while True:
-            line = self.lines.get(timeout=TIMEOUT)
+            line = self._line(deadline, "drain")
             if line is None:
                 return
             self._parse(line)
