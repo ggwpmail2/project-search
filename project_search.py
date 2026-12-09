@@ -24,10 +24,21 @@ import numpy as np
 
 KINDS = ("code", "text", "wiki")
 
+
+def _redact_url(url: str) -> str:
+    """URL без userinfo для печати: user:pass@host → host. Креды не попадают
+    в статус/списки/сообщения об ошибках; значение ключа живёт только в env."""
+    return re.sub(r"//[^/@]+@", "//", url)
+
+
 EMBED_URL = os.environ.get(
     "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
 )
-EMBED_DOWN = f"Сервер эмбеддингов не отвечает (PROJECT_SEARCH_EMBED_URL={EMBED_URL}). Запусти сервер эмбеддингов и повтори."
+EMBED_DOWN = (
+    f"Сервер эмбеддингов не отвечает "
+    f"(PROJECT_SEARCH_EMBED_URL={_redact_url(EMBED_URL)}). "
+    "Запусти сервер эмбеддингов и повтори."
+)
 BATCH = 16
 SCHEMA = 1
 
@@ -207,6 +218,12 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
         raise SystemExit("Нужен id провайдера")
     if not url:
         raise SystemExit("Нужен url провайдера")
+    if urllib.parse.urlsplit(url).username is not None:
+        # сам url в ошибку не включаем: он и есть небезопасная часть
+        raise SystemExit(
+            f"URL профиля '{pid}' не должен содержать креды в userinfo: "
+            "ключ задаётся через api_key_env"
+        )
     p = {
         "id": pid,
         "type": type,
@@ -403,54 +420,78 @@ def resolve_project(
 def set_project_models(
     pid, embed: str | None = None, rerank: str | None = None
 ) -> dict:
-    """Назначение профилей проекту: валидация через provider_for, затем атомарное
-    сохранение реестра. rerank «»/'0' — выкл; embed «» — дефолт вида; None — не трогать.
-    Ошибка валидации — SystemExit (как add_provider), реестр при этом не меняется."""
-    cfg = resolve_project(pid)
-    models = dict(cfg.get("models") or {})
-    try:
-        for kind, val in (("embed", embed), ("rerank", rerank)):
-            if val is None:
-                continue
-            models[kind] = val
+    """Назначение профилей проекту: read-validate-merge-save под одним локом
+    реестра — параллельная правка другого поля не теряется. rerank «»/'0' — выкл,
+    embed «» — дефолт вида, None — не трогать. Ошибки — RuntimeError: SystemExit
+    остаётся только на границе CLI (Task 3 вызывает этот helper напрямую);
+    реестр при ошибке валидации не меняется."""
+    changes = {k: v for k, v in (("embed", embed), ("rerank", rerank)) if v is not None}
+    with _registry_lock():
+        try:
+            cfg = resolve_project(pid)
+        except SystemExit as e:
+            raise RuntimeError(str(e)) from e
+        models = {**(cfg.get("models") or {}), **changes}
+        for kind in changes:
             provider_for(
                 {**cfg, "models": models}, kind
             )  # id/тип/битость → RuntimeError
-    except RuntimeError as e:
-        raise SystemExit(str(e)) from e
-    with _registry_lock():
         reg = load_registry()
-        reg[cfg["id"]] = {**cfg, "models": models}
+        entry = reg[cfg["id"]]
+        entry["models"] = {**(entry.get("models") or {}), **changes}  # merge, не замена
         save_registry(reg)
-        return reg[cfg["id"]]
+        return entry
 
 
 def reindex_project(
-    pid, embed: str, progress: dict | None = None, log=lambda *a: None
+    pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
 ) -> dict:
-    """Индекс для профиля embed строится на копии cfg; models.embed в реестр
-    пишется только после успешной сборки. При ошибке проект остаётся на старом
-    профиле, старый файл индекса не удаляется. EmbedDown проходит наружу (main → rc 1);
-    прочие RuntimeError — SystemExit без traceback. progress при успехе обогащается
-    итогами changed/gone/chunks — их печатает CLI."""
-    cfg = resolve_project(pid)
+    """Индекс для профиля embed строится на копии cfg; models.embed в реестр пишется
+    только после успешной сборки и сверки, что профиль (id+url+model+api_key_env)
+    и корень проекта не изменились во время неё. Явный профиль, дающий уже активную
+    БД, отклоняется («профиль уже активен; используйте index»): иначе update писал
+    бы прямо в активный индекс. embed=None — пересборка активного профиля без
+    переключения (эквивалент index). При ошибке проект остаётся на старом профиле,
+    старый файл индекса не удаляется. EmbedDown — наружу (main → rc 1); прочие
+    ошибки — RuntimeError (SystemExit только в CLI). progress при успехе
+    обогащается changed/gone/chunks — их печатает CLI."""
     try:
-        changed, gone, chunks = update(
-            {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}, progress, log
-        )
-    except RuntimeError as e:
-        raise SystemExit(str(e)) from e
-    with _registry_lock():
-        reg = load_registry()
-        reg[cfg["id"]]["models"] = {
-            **reg[cfg["id"]].get("models", {}),
-            "embed": embed,
-        }
-        save_registry(reg)
-        cfg = reg[cfg["id"]]
+        cfg = resolve_project(pid)
+    except SystemExit as e:
+        raise RuntimeError(str(e)) from e
+    ep = None
+    if embed is not None:
+        target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
+        ep = provider_for(target, "embed")  # id/тип/битость → RuntimeError до сборки
+        if db_path(target, ep) == db_path(cfg):
+            raise RuntimeError("профиль уже активен; используйте index")
+    else:
+        target = cfg
+    changed, gone, chunks = update(target, progress, log)
+    if embed is None:
+        return_cfg = cfg
+    else:
+        with _registry_lock():
+            prov = load_providers()
+            cur = prov.get(embed)
+            reg = load_registry()
+            entry = reg.get(cfg["id"])
+            if entry is None:
+                raise RuntimeError("проект удалён во время сборки; повторите")
+            if entry.get("root") != cfg["root"]:
+                raise RuntimeError(
+                    "корень проекта изменился во время сборки; повторите"
+                )
+            if cur is None or any(
+                cur.get(k) != ep.get(k) for k in ("id", "url", "model", "api_key_env")
+            ):
+                raise RuntimeError("профиль изменился во время сборки; повторите")
+            entry["models"] = {**(entry.get("models") or {}), "embed": embed}
+            save_registry(reg)
+            return_cfg = entry
     if progress is not None:
         progress.update(changed=changed, gone=gone, chunks=chunks)
-    return cfg
+    return return_cfg
 
 
 def _git_candidates(root: str) -> list[str] | None:
@@ -731,7 +772,8 @@ def _embed_down(profile) -> str:
     if profile is None:
         return EMBED_DOWN
     return (
-        f"Сервер эмбеддингов не отвечает (профиль {profile['id']}, {profile['url']}). "
+        f"Сервер эмбеддингов не отвечает (профиль {profile['id']}, "
+        f"{_redact_url(profile['url'])}). "
         "Запусти сервер эмбеддингов и повтори."
     )
 
@@ -1495,9 +1537,10 @@ def make_server(port: int = 8765) -> ThreadingHTTPServer:
 
 def status(cfg: dict) -> None:
     """Печатает состояние индекса, серверов и id активных профилей (без секретов).
-    Сбой model lookup (нельзя вычислить имя индекса) бросает EmbedDown в конце
-    (main: сообщение, rc 1); падение ping при известной модели — только строка
-    «эмбеддинги», rc 0. Реранкер печатается всегда.
+    Сбой model lookup (нельзя вычислить имя индекса) — EmbedDown в конце
+    (main: сообщение, rc 1); отсутствующий env-ключ модели — та же ветка:
+    строка «эмбеддинги» + rc 1, не traceback. Падение ping при известной модели —
+    только строка «эмбеддинги», rc 0. Реранкер печатается всегда.
     Открывает индекс только для чтения (mode=ro): не создаёт cache_dir, БД
     и providers.json."""
     down: EmbedDown | None = None
@@ -1507,8 +1550,12 @@ def status(cfg: dict) -> None:
     try:
         db = db_for(cfg, readonly=True, profile=ep)  # нет файла -> None, без mkdir
     except EmbedDown as e:
-        embs = f"{ep['url']} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+        embs = f"{_redact_url(ep['url'])} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
         down = e
+    except RuntimeError as e:
+        # нет env-ключа: имя индекса не вычислить — строка + rc 1, не traceback
+        embs = f"{_redact_url(ep['url'])} — {e} (профиль: {ep['id']})"
+        down = EmbedDown(str(e))
     if db is not None:
         try:
             files_n, chunks_n = db.execute(
@@ -1537,21 +1584,24 @@ def status(cfg: dict) -> None:
     if down is None:  # модель известна: ping; недоступен/мисконфиг -> строка, rc 0
         try:
             embed(["ping"], ep)
-            embs = f"{ep['url']} ({model_id(ep)}) — работает (профиль: {ep['id']})"
-        except EmbedDown:
             embs = (
-                f"{ep['url']} ({model_id(ep)}) — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов "
+                f"{_redact_url(ep['url'])} ({model_id(ep)}) — работает "
                 f"(профиль: {ep['id']})"
             )
+        except EmbedDown:
+            embs = (
+                f"{_redact_url(ep['url'])} ({model_id(ep)}) — НЕ ОТВЕЧАЕТ, "
+                f"запусти сервер эмбеддингов (профиль: {ep['id']})"
+            )
         except RuntimeError as e:  # нет env-ключа и т.п.: строка, а не traceback
-            embs = f"{ep['url']} — {e} (профиль: {ep['id']})"
+            embs = f"{_redact_url(ep['url'])} — {e} (профиль: {ep['id']})"
     rp = provider_for(cfg, "rerank")
     if rp is None:
         rr = "отключён"
-        rurl = RERANK_URL if RERANK_URL in ("", "0") else "—"
+        rurl = _redact_url(RERANK_URL) if RERANK_URL in ("", "0") else "—"
         rpid = "—"
     else:
-        rurl, rpid = rp["url"], rp["id"]
+        rurl, rpid = _redact_url(rp["url"]), rp["id"]
         rr = (
             "работает"
             if rerank("ping", ["ping"], rp) is not None
@@ -1633,14 +1683,33 @@ def _log_progress(msg: str) -> None:
     print(msg, end="\r", file=sys.stderr, flush=True)
 
 
+def _probe_model(p: dict) -> str:
+    """Свежий GET /models в обход явной model и кэша model_id: providers test
+    обязан ходить в сеть и слать ключ, иначе проходит молча при мёртвом сервере.
+    Нет ключа → RuntimeError (сообщение про имя env-переменной); сбой сети/ответа →
+    EmbedDown (main → rc 1), как у model_id."""
+    url = p["url"].rsplit("/embeddings", 1)[0] + "/models"
+    headers = {}
+    if secret := provider_secret(p):  # вне try: отсутствие ключа — не «сервер мёртв»
+        headers["Authorization"] = f"Bearer {secret}"
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=5
+        ) as r:
+            return json.load(r)["data"][0]["id"]
+    except Exception as e:
+        raise EmbedDown(_embed_down(p)) from e
+
+
 def _cmd_providers(args) -> int:
-    """Диспетчер providers: list/add/remove печатают результат; test гоняет
-    model_id (embed) или пинг реранкера, url «0»/«» = отключён (не ошибка).
-    rc 1 — недоступен/нет ключа; EmbedDown уходит main (сообщение, rc 1)."""
+    """Диспетчер providers: list/add/remove печатают результат (URL — без userinfo);
+    test гоняет свежий GET /models (embed) или пинг реранкера, url «0»/«» = отключён
+    (не ошибка). rc 1 — недоступен/нет ключа; EmbedDown → main (сообщение, rc 1)."""
     if args.pfunc == "list":
         for pid, p in sorted(load_providers().items()):
             print(
-                f"{pid}  {p['type']}  {p['url']}  model={p['model'] or '—'}  "
+                f"{pid}  {p['type']}  {_redact_url(p['url'])}  "
+                f"model={p['model'] or '—'}  "
                 f"key-env={p['api_key_env'] or '—'}  timeout={p['timeout']}"
             )
         return 0
@@ -1648,7 +1717,7 @@ def _cmd_providers(args) -> int:
         p = add_provider(
             args.id, args.type, args.url, args.model, args.key_env, args.timeout
         )
-        print(f"профиль '{p['id']}' добавлен: {p['url']} ({p['type']})")
+        print(f"профиль '{p['id']}' добавлен: {_redact_url(p['url'])} ({p['type']})")
         return 0
     if args.pfunc == "remove":
         remove_provider(args.id)
@@ -1663,7 +1732,7 @@ def _cmd_providers(args) -> int:
     p = prov[args.id]
     if p["type"] == "embed":
         try:
-            mid = model_id(p)
+            mid = _probe_model(p)
         except RuntimeError as e:  # нет env-ключа и т.п.: строка, не traceback
             print(f"{args.id}: {e}", file=sys.stderr)
             return 1
@@ -1674,7 +1743,8 @@ def _cmd_providers(args) -> int:
         return 0
     if rerank("ping", ["ping"], p) is None:
         print(
-            f"{args.id}: НЕ ОТВЕЧАЕТ, запусти сервер реранкера ({p['url']})",
+            f"{args.id}: НЕ ОТВЕЧАЕТ, запусти сервер реранкера "
+            f"({_redact_url(p['url'])})",
             file=sys.stderr,
         )
         return 1
@@ -1735,10 +1805,17 @@ def main(argv: list[str] | None = None) -> int:
     mo.add_argument("--embed", help="id профиля эмбеддингов")
     mo.add_argument("--rerank", help="id профиля реранкера; «0» — выкл")
     rx = sub.add_parser(
-        "reindex", help="собрать индекс для другого эмбед-профиля и переключиться"
+        "reindex",
+        help="собрать индекс для другого эмбед-профиля и переключиться; "
+        "без --embed — пересборка активного профиля (как index, без переключения)",
     )
     rx.add_argument("project", nargs="?", help="по умолчанию — проект по текущей папке")
-    rx.add_argument("--embed", required=True, help="id профиля эмбеддингов")
+    rx.add_argument(
+        "--embed",
+        default=None,
+        help="id профиля эмбеддингов; без флага — пересборка "
+        "активного профиля (как index)",
+    )
     args = p.parse_args(argv)
     try:
         if args.cmd == "add":
@@ -1754,13 +1831,18 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "providers":
             return _cmd_providers(args)
         elif args.cmd == "model":
-            cfg = (
-                resolve_project(args.project)
-                if args.embed is None and args.rerank is None
-                else set_project_models(
-                    args.project, embed=args.embed, rerank=args.rerank
+            try:
+                cfg = (
+                    resolve_project(args.project)
+                    if args.embed is None and args.rerank is None
+                    else set_project_models(
+                        args.project, embed=args.embed, rerank=args.rerank
+                    )
                 )
-            )
+            except (
+                RuntimeError
+            ) as e:  # helper'ы кидают RuntimeError; граница — SystemExit
+                raise SystemExit(str(e)) from e
             m = cfg.get("models") or {}
             r = m.get("rerank")
             print(
@@ -1769,15 +1851,21 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "reindex":
             prog = {}
-            cfg = reindex_project(
-                args.project, args.embed, progress=prog, log=_log_progress
-            )
+            try:
+                cfg = reindex_project(
+                    args.project, args.embed, progress=prog, log=_log_progress
+                )
+            except RuntimeError as e:  # граница CLI: сообщение, rc 1, без traceback
+                raise SystemExit(str(e)) from e
             print(file=sys.stderr, flush=True)  # завершить строку прогресса
             print(
                 f"файлов изменено {prog['changed']}, удалено {prog['gone']}, "
                 f"кусков {prog['chunks']}"
             )
-            print(f"профиль эмбеддингов: {cfg['models']['embed']}")
+            print(
+                f"профиль эмбеддингов: "
+                f"{(cfg.get('models') or {}).get('embed') or 'по умолчанию'}"
+            )
         elif args.cmd == "search":
             cfg = resolve_project(args.project)
             update(cfg, log=_log_progress)

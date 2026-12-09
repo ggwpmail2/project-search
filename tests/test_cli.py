@@ -221,12 +221,8 @@ def test_providers_list_add_remove_cli(tmp_path, monkeypatch, capsys):
 
 def test_providers_test_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
-    # embed с явной model: model_id без сети
-    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
-    assert ps.main(["providers", "test", "e2"]) == 0
-    assert "fake" in capsys.readouterr().out
-    # embed без model и с мёртвым url: EmbedDown → main, rc 1, сообщение в stderr
-    ps.add_provider("dead", "embed", "http://127.0.0.1:1/v1/embeddings")
+    # мёртвый embed с ЯВНОЙ model: раньше test проходил молча (model_id без сети)
+    ps.add_provider("dead", "embed", "http://127.0.0.1:1/v1/embeddings", model="m")
     assert ps.main(["providers", "test", "dead"]) == 1
     assert "не отвечает" in capsys.readouterr().err
     # реранкер с url «0» — отключён, это не ошибка
@@ -237,19 +233,106 @@ def test_providers_test_cli(tmp_path, monkeypatch, capsys):
     ps.add_provider("rd", "rerank", "http://127.0.0.1:1/v1/rerank")
     assert ps.main(["providers", "test", "rd"]) == 1
     assert "НЕ ОТВЕЧАЕТ" in capsys.readouterr().err
-    # реранкер живой (фейковый ответ) → работает, rc 0
-    ps.add_provider("rok", "rerank", "https://api.example/v1/rerank")
-    monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
-        lambda req, timeout=None: _R(
-            {"results": [{"index": 0, "relevance_score": 0.5}]}
-        ),
+    # живые: свежий GET /models в обход явной model и кэша, ключ — в заголовке
+    monkeypatch.setenv("MY_KEY", "topsecret")
+    seen = []
+
+    def urlopen(req, timeout=None):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        if "rerank" in req.full_url:
+            return _R({"results": [{"index": 0, "relevance_score": 0.5}]})
+        return _R({"data": [{"id": "fresh"}]})
+
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    ps.add_provider(
+        "cloud",
+        "embed",
+        "https://api.example/v1/embeddings",
+        model="explicit",
+        api_key_env="MY_KEY",
     )
+    assert ps.main(["providers", "test", "cloud"]) == 0
+    out = capsys.readouterr().out
+    assert "fresh" in out and "explicit" not in out  # пошёл в сеть, а не вернул model
+    assert seen[0] == ("https://api.example/v1/models", "Bearer topsecret")
+    assert "topsecret" not in out  # значение ключа не печатается
+    # ключ задан, но переменная не определена → rc 1 с именем переменной
+    ps.add_provider(
+        "nokey", "embed", "https://api.example/v1/embeddings", api_key_env="GONE_KEY"
+    )
+    assert ps.main(["providers", "test", "nokey"]) == 1
+    assert "GONE_KEY" in capsys.readouterr().err
+    ps.add_provider("rok", "rerank", "https://api.example/v1/rerank")
     assert ps.main(["providers", "test", "rok"]) == 0
     assert "работает" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="nope"):
         ps.main(["providers", "test", "nope"])
+
+
+def test_url_credentials_redacted_in_cli_and_status(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PROJECT_SEARCH_RERANK_URL", "0")  # сид: реранкер выкл
+    monkeypatch.setattr(ps, "RERANK_URL", "0")
+    prov = ps.load_providers()
+    prov["cred"] = {
+        "id": "cred",
+        "type": "embed",
+        "url": "https://user:pass@127.0.0.1:1/v1/embeddings",
+        "model": "m",
+        "api_key_env": "",
+        "timeout": 10,
+    }
+    ps.save_providers(prov)
+    # список профилей: url печатается без userinfo
+    assert ps.main(["providers", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "user:pass" not in out and "127.0.0.1:1" in out
+    # status: падение пинга печатает url без кредов (и в stdout, и в ошибке)
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+    assert ps.main(["model", "p", "--embed", "cred"]) == 0
+    capsys.readouterr()
+    rc = ps.main(["status", "p"])  # мёртвый хост: ping падает, строка вместо сбоя
+    out, err = capsys.readouterr()
+    assert rc == 0 and "НЕ ОТВЕЧАЕТ" in out
+    assert "user:pass" not in out and "user:pass" not in err
+    assert "127.0.0.1:1" in out
+
+
+def test_status_missing_key_reports_without_traceback(tmp_path, monkeypatch, capsys):
+    # model_id внутри db_path читает ключ раньше ping: без этой ветки — traceback
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+    ps.add_provider(
+        "cloud", "embed", "https://api.example/v1/embeddings", api_key_env="GONE_KEY"
+    )  # переменная не задана
+    assert ps.main(["model", "p", "--embed", "cloud"]) == 0
+    capsys.readouterr()
+    rc = ps.main(["status", "p"])
+    out, err = capsys.readouterr()
+    assert rc == 1
+    assert "GONE_KEY" in err and "Traceback" not in err
+    assert "cloud" in out  # статус напечатан целиком, а не упал
+
+
+def test_reindex_cli_without_embed_refreshes(tmp_path, monkeypatch, capsys, fake_model):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("# Глава\n" + "текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+    assert ps.main(["index", "p"]) == 0
+    capsys.readouterr()
+    (root / "b.md").write_text("ещё один текстовый файл", encoding="utf-8")
+    assert ps.main(["reindex", "p"]) == 0  # без --embed: пересборка активного профиля
+    out = capsys.readouterr().out
+    assert "файлов изменено 1" in out and "по умолчанию" in out
+    assert "models" not in ps.load_registry()["p"]  # переключения не было
 
 
 def test_model_cli(tmp_path, monkeypatch, capsys):

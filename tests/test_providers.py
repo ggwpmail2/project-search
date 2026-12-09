@@ -1,6 +1,7 @@
 import json
 import threading
 import urllib.error
+from pathlib import Path
 
 import pytest
 
@@ -521,6 +522,11 @@ def test_rerank_switch_no_reindex(tmp_path, monkeypatch, project):
     ps.save_registry({"p": project})
     ps.update(project)
     before = ps.stats(project)
+
+    def _no_update(*a, **k):  # спай: смена реранкера обязана мгновенно вызвать update
+        raise AssertionError("смена реранкера не должна переиндексировать")
+
+    monkeypatch.setattr(ps, "update", _no_update)
     ps.set_project_models("p", rerank="")
     after = ps.stats(ps.load_registry()["p"])
     assert after["files"] == before["files"] and after["chunks"] == before["chunks"]
@@ -530,22 +536,145 @@ def test_set_project_models_validates_and_saves(tmp_path, monkeypatch, project):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.add_provider("e2", "embed", "http://127.0.0.1:9/v1/embeddings", model="m")
-    with pytest.raises(SystemExit, match="nope"):
+    with pytest.raises(RuntimeError, match="nope"):
         ps.set_project_models("p", embed="nope")  # неизвестный id
-    with pytest.raises(SystemExit, match="e2"):
+    with pytest.raises(RuntimeError, match="e2"):
         ps.set_project_models("p", rerank="e2")  # embed-профиль не бывает реранкером
     assert "models" not in ps.load_registry()["p"]  # невалидное назначение не сохранено
     out = ps.set_project_models("p", embed="e2", rerank="")
     assert out["models"] == {"embed": "e2", "rerank": ""}
     assert ps.load_registry()["p"]["models"] == {"embed": "e2", "rerank": ""}
     assert ps.provider_for(out, "rerank") is None  # "" — реранкер выключен
-    with pytest.raises(SystemExit):
+    with pytest.raises(RuntimeError):
         ps.set_project_models("nope", embed="e2")  # неизвестный проект
 
 
 def test_reindex_unknown_profile_keeps_registry(tmp_path, monkeypatch, project):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
-    with pytest.raises(SystemExit, match="nope"):
+    with pytest.raises(RuntimeError, match="nope"):
         ps.reindex_project("p", "nope")
     assert "models" not in ps.load_registry()["p"]
+
+
+# --- ревью Task 2: активный профиль, параллельность, идентичность, креды ---
+
+
+def test_reindex_same_profile_rejected(tmp_path, monkeypatch, project):
+    # reindex в уже активную БД писал бы прямо в активный индекс (удаления
+    # коммитятся до эмбеда) — запрещаем, обновлять нужно через index
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    active_db = ps.db_path(project)  # собранный активный индекс
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    called = []
+    monkeypatch.setattr(ps, "update", lambda *a, **k: called.append(a))
+    with pytest.raises(RuntimeError, match="активен"):
+        ps.reindex_project("p", "local-embed")  # дефолтный профиль = активный
+    ps.set_project_models("p", embed="e2")  # переключение (без update) законно
+    with pytest.raises(RuntimeError, match="активен"):
+        ps.reindex_project("p", "e2")
+    assert called == []  # active DB не тронута: update не запускался вовсе
+    assert ps.load_registry()["p"]["models"]["embed"] == "e2"
+    assert active_db.exists()  # активный индекс цел
+
+
+def test_reindex_without_embed_refreshes_active(tmp_path, monkeypatch, project):
+    # embed опущен → пересборка активного профиля (как index), без переключения
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    Path(project["root"], "b.md").write_text("новый файл текста", encoding="utf-8")
+    prog = {}
+    out = ps.reindex_project("p", progress=prog)
+    assert prog["changed"] == 1 and prog["chunks"] >= 1  # пересборка прошла
+    assert "models" not in ps.load_registry()["p"]  # ничего не переключали
+    assert out["id"] == "p"
+    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2
+
+
+def test_reindex_aborts_if_profile_changed_during_build(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    real_update = ps.update
+
+    def update_then_edit(cfg, progress=None, log=lambda *a: None):
+        out = real_update(cfg, progress, log)
+        prov = ps.load_providers()  # конкурентная правка профиля во время сборки
+        prov["e2"]["model"] = "other"
+        ps.save_providers(prov)
+        return out
+
+    monkeypatch.setattr(ps, "update", update_then_edit)
+    with pytest.raises(RuntimeError, match="изменил"):
+        ps.reindex_project("p", "e2")
+    assert "models" not in ps.load_registry()["p"]  # не переключили на другой профиль
+
+
+def test_reindex_aborts_if_root_changed_during_build(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    real_update = ps.update
+
+    def update_then_edit(cfg, progress=None, log=lambda *a: None):
+        out = real_update(cfg, progress, log)
+        reg = ps.load_registry()  # проект переехал во время сборки
+        reg["p"]["root"] = str(tmp_path / "moved")
+        ps.save_registry(reg)
+        return out
+
+    monkeypatch.setattr(ps, "update", update_then_edit)
+    with pytest.raises(RuntimeError, match="корень"):
+        ps.reindex_project("p", "e2")
+    reg = ps.load_registry()
+    assert reg["p"]["root"] == str(tmp_path / "moved")
+    assert "models" not in reg["p"]  # индекс для старого корня не публикуем
+
+
+def test_concurrent_assignment_not_lost(tmp_path, monkeypatch, project):
+    # правка rerank приходит между чтением и записью назначения embed:
+    # merge по свежей записи (под локом) обязан её сохранить
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.add_provider("e2", "embed", "http://127.0.0.1:9/v1/embeddings", model="m")
+    ps.add_provider("rr", "rerank", "http://127.0.0.1:9/v1/rerank")
+    real_provider_for = ps.provider_for
+    fired = []
+
+    def racing_provider_for(cfg, kind):
+        if kind == "embed" and not fired:
+            fired.append(1)
+            reg = ps.load_registry()  # другой писатель успел между чтением и записью
+            reg["p"]["models"] = {**(reg["p"].get("models") or {}), "rerank": "rr"}
+            ps.save_registry(reg)
+        return real_provider_for(cfg, kind)
+
+    monkeypatch.setattr(ps, "provider_for", racing_provider_for)
+    out = ps.set_project_models("p", embed="e2")
+    assert fired, "гонка не смоделирована — тест ничего не проверяет"
+    assert out["models"] == {"embed": "e2", "rerank": "rr"}
+    assert ps.load_registry()["p"]["models"] == {"embed": "e2", "rerank": "rr"}
+
+
+def test_add_provider_rejects_url_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    with pytest.raises(SystemExit, match="api_key_env"):
+        ps.add_provider("c", "embed", "https://user:pass@example.com/v1/embeddings")
+    assert "c" not in ps.load_providers()  # битый профиль не сохранён
+    # ошибка не эхо-нет самих кредов (ни напрямую, ни через CLI-границу)
+    with pytest.raises(SystemExit) as e:
+        ps.main(
+            [
+                "providers",
+                "add",
+                "c",
+                "--type",
+                "embed",
+                "--url",
+                "https://user:pass@example.com/v1/embeddings",
+            ]
+        )
+    assert "user:pass" not in str(e.value)
