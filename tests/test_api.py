@@ -129,26 +129,20 @@ def test_api_is_readonly(project):
     assert snap() == before
 
 
-def test_stats_tracks_each_active_refresh(project):
-    # второй запрос не должен затирать активный refresh первого: учёт по id проекта
+def test_api_reports_idle_indexing(project):
+    # Этап 1: indexing/error — только про refresh этого процесса; API не refresh'ит,
+    # Index не удерживается: после серии поиска stats всегда показывает покой
+    ps.save_registry({"p": project})
     ps.update(project)
-    busy = ps.Index(project)
-    ev = threading.Event()
-    busy.thread = threading.Thread(target=ev.wait, daemon=True)
-    busy.thread.start()
-    busy.progress.update(done=1, total=9)
-    busy.error = "фоновая ошибка"
-    later = ps.Index(project)  # свежий Index без фонового потока — не «глушит» busy
-    ps._REFRESHES[project["id"]] = [busy, later]
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        s = ps.stats(project)
-        assert (
-            s["indexing"] == {"done": 1, "total": 9} and s["error"] == "фоновая ошибка"
-        )
+        url = f"http://127.0.0.1:{port}/api/search?q={urllib.parse.quote('текст')}&project=p"
+        for _ in range(3):
+            assert json.load(urllib.request.urlopen(url))["hits"]
     finally:
-        ev.set()
-        busy.thread.join()
-    assert ps.stats(project)["indexing"] == {
-        "done": 0,
-        "total": 0,
-    }  # мёртвые записи чистятся
+        srv.shutdown()
+        srv.server_close()
+    s = ps.stats(project)
+    assert s["indexing"] == {"done": 0, "total": 0} and s["error"] is None

@@ -477,21 +477,21 @@ def db_path(cfg: dict) -> Path:
 
 
 def db_for(cfg: dict, readonly: bool = False) -> sqlite3.Connection | None:
-    """readonly=True — sqlite URI mode=ro: не создаёт и не меняет индекс; нет файла — None.
-    shortcut: без immutable=1 ro-открытие WAL оставляет рядом -wal/-shm, но immutable
-    игнорирует непроигранный wal и не видит параллельного писателя; при живом wal
-    открываем обычный ro, а при гонке с CLI-индексацией возможна битая страница —
-    API отвечает error, а не падает."""
+    """readonly=True — индекс открывается только для чтения; нет файла — None."""
     path = db_path(cfg)
     if readonly:
         if not path.exists():
             return None
-        uri = path.as_uri() + "?mode=ro"
-        if not any(
-            path.with_name(path.name + s).exists() for s in ("-wal", "-shm")
-        ):  # чистый WAL: immutable=1, иначе ro-открытие оставит свои -wal/-shm
-            uri += "&immutable=1"
-        return sqlite3.connect(uri, uri=True, timeout=60, check_same_thread=False)
+        # shortcut: immutable=1 не создаёт сайдкаров (-wal/-shm) и не берёт локов, но читает
+        # последнее чекапоинченное состояние: параллельная CLI-индексация видна только после
+        # чекапоинта — для локальной панели Этапа 1 это приемлемо. Апгрейд: общее read-
+        # соединение на serve или checkpoint по завершении index.
+        return sqlite3.connect(
+            path.as_uri() + "?mode=ro&immutable=1",
+            uri=True,
+            timeout=60,
+            check_same_thread=False,
+        )
     db = sqlite3.connect(path, timeout=60, check_same_thread=False)
     try:
         db.execute("pragma journal_mode=wal")
@@ -823,10 +823,6 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
 
 # --- статистика и JSON API для панели (только loopback, только чтение) ---
 
-# project id -> Index последних запросов: stats ищет среди них живые фоновые refresh.
-# Учёт по id, а не «последний Index»: второй запрос не затирает активный refresh первого.
-_REFRESHES: dict[str, list[Index]] = {}
-
 
 def stats(cfg: dict) -> dict:
     """Состояние проекта только для чтения: индекс не создаёт и не меняет;
@@ -840,17 +836,12 @@ def stats(cfg: dict) -> dict:
         "chunks": {},
         "updated": None,
         "stale": {"changed": 0, "gone": 0},
+        # shortcut: indexing/error — только для refresh внутри этого процесса, а API
+        # не refresh'ит вовсе; внешняя CLI-индексация в другом процессе не видна.
+        # Апгрейд — progress-файл/сокет, когда serve сам станет владельцем индексации.
         "indexing": {"done": 0, "total": 0},
         "error": None,
     }
-    live = [
-        ix for ix in _REFRESHES.get(s["id"], []) if ix.thread and ix.thread.is_alive()
-    ]
-    _REFRESHES[s["id"]] = live
-    if live:
-        ix = live[-1]
-        s["indexing"] = {"done": ix.progress["done"], "total": ix.progress["total"]}
-        s["error"] = ix.error
     try:
         s["files"]["total"] = len(list_files(cfg))
         db = db_for(cfg, readonly=True)
@@ -954,7 +945,7 @@ class _ApiHandler(BaseHTTPRequestHandler):
             self._json({"error": "нужен параметр q"}, 400)
             return
         cfg = self._cfg(qs)
-        idx = Index(cfg, readonly=True)  # API только читает: файл индекса не трогаем
+        idx = Index(cfg, readonly=True)  # локальная переменная: API не хранит Index-ы
         try:
             notes, hits = idx.search(
                 q,
@@ -965,7 +956,6 @@ class _ApiHandler(BaseHTTPRequestHandler):
         finally:
             if idx.db is not None:
                 idx.db.close()
-        _REFRESHES.setdefault(cfg["id"], []).append(idx)
         self._json(hits_json(notes, hits))
 
 
