@@ -41,7 +41,7 @@ def test_stats_shape_without_index(project):
         "indexing",
         "error",
     }
-    assert s["files"] == {"total": 1, "indexed": 0}
+    assert s["files"] == {"total": 1, "indexed": 0, "by_kind": {}}
     assert s["indexing"] == {"done": 0, "total": 0}
     assert s["updated"] is None and s["error"] is None
     assert s["db"] is None and not ps.db_path(project).exists()
@@ -69,10 +69,10 @@ def test_http_endpoints(project):
         url = f"http://127.0.0.1:{port}/api/search?q={urllib.parse.quote('текст')}&project=p"
         res = json.load(urllib.request.urlopen(url))
         assert res["hits"] and res["hits"][0]["path"] == "a.md"
-        g = json.load(
-            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?project=p")
-        )
-        assert set(g) == {"nodes", "edges"}
+        gr = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?project=p")
+        assert "application/json" in gr.headers["content-type"]
+        assert "charset=utf-8" in gr.headers["content-type"]
+        assert json.load(gr) == {"nodes": [], "edges": []}
         r = urllib.request.urlopen(f"http://127.0.0.1:{port}/")
         assert r.status == 200 and "text/html" in r.headers["content-type"]
     finally:
@@ -137,7 +137,11 @@ def test_http_bad_requests(project):
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        for path in ("/api/search?project=p", "/api/search?q=a&project=nope"):
+        for path in (
+            "/api/search?project=p",
+            "/api/search?q=a&project=nope",
+            "/api/search?q=a&project=p&kind=bogus",
+        ):
             with pytest.raises(urllib.error.HTTPError) as e:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}{path}")
             assert e.value.code == 400 and "error" in json.load(e.value)
@@ -149,21 +153,58 @@ def test_http_bad_requests(project):
         srv.server_close()
 
 
+def test_http_rejects_foreign_host(project):
+    # DNS-rebinding: Host не loopback/<порт> обязан получить 403 до диспатча
+    import http.client
+
+    ps.save_registry({"p": project})
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.putrequest("GET", "/api/projects", skip_host=True)
+        conn.putheader("Host", "evil.example")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 403
+        conn.close()
+        # loopback с верным портом проходит
+        assert (
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/projects").status
+            == 200
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_graph_without_project_returns_empty(project):
+    # панель шлёт /api/graph без project — обязана получить пустую форму 200, а не 400
+    ps.save_registry({"p": project})
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        r = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph")
+        assert r.status == 200 and json.load(r) == {"nodes": [], "edges": []}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_api_is_readonly(project):
-    # GET-ы не создают и не изменяют индекс: ни БД, ни wal/shm, ни реестр
+    # GET-ы не пишут main-DB (size/mtime .db неизменны) и не трогают реестр;
+    # -shm/-wal сайдкары могут появиться — это не запись main-DB.
     ps.save_registry({"p": project})
     ps.update(project)
     (Path(project["root"]) / "a.md").write_text(
         "# Раздел\n" + "новое " * 300, encoding="utf-8"
     )  # непросроченный источник: write-путь его бы переиндексировал
-
-    def snap():
-        return {
-            f.name: (f.stat().st_mtime_ns, f.stat().st_size)
-            for f in ps.cache_dir().iterdir()
-        }
-
-    before = snap()
+    dbpath = ps.db_path(project)
+    regpath = ps.cache_dir() / "registry.json"
+    db_before = (dbpath.stat().st_mtime_ns, dbpath.stat().st_size)
+    reg_before = (regpath.stat().st_mtime_ns, regpath.stat().st_size)
     srv = ps.make_server(0)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -179,7 +220,37 @@ def test_api_is_readonly(project):
     finally:
         srv.shutdown()
         srv.server_close()
-    assert snap() == before
+    assert (dbpath.stat().st_mtime_ns, dbpath.stat().st_size) == db_before
+    assert (regpath.stat().st_mtime_ns, regpath.stat().st_size) == reg_before
+
+
+def test_relative_home_allows_readonly_get(tmp_path, monkeypatch, fake_model):
+    # относительный PROJECT_SEARCH_HOME резолвится в абсолютный: write-путь его создаёт,
+    # а read-only GET находит индекс и ничего не создаёт
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", "relhome")
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 200, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+    ps.save_registry({"p": cfg})
+    ps.update(cfg)
+    assert (
+        tmp_path / "relhome"
+    ).is_dir()  # mkdir только на write-пути, по абсолютному пути
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        data = json.load(
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/projects")
+        )
+        assert any(
+            p["id"] == "p" and p["files"]["indexed"] == 1 for p in data["projects"]
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_api_reports_idle_indexing(project):

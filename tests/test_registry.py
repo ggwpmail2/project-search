@@ -86,8 +86,68 @@ def test_git_listing_handles_nonascii_names(tmp_path):
     assert dict(ps.list_files(cfg))["résumé.md"] == "text"
 
 
+def test_spec_example_config_verbatim(tmp_path, monkeypatch):
+    # конфиг из spec (design.md): опущены max_file/exclude/paths — дефолты не должны давать KeyError
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    (tmp_path / "vendor").mkdir(parents=True)
+    (tmp_path / "glavy").mkdir(parents=True)
+    (tmp_path / "docs" / "wiki").mkdir(parents=True)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "vendor" / "v.py").write_text("y = 2\n", encoding="utf-8")
+    (tmp_path / "glavy" / "g.md").write_text("# G\n", encoding="utf-8")
+    (tmp_path / "docs" / "wiki" / "w.md").write_text("# W\n", encoding="utf-8")
+    cfg = {
+        "id": "plitkamoscow",
+        "root": str(tmp_path),
+        "code": {"exts": [".py"], "exclude": "(^|/)(vendor|node_modules)/"},
+        "text": {"paths": ["glavy"], "exts": [".md", ".txt"]},
+        "wiki": {"paths": ["docs/wiki"], "exts": [".md"]},
+    }
+    files = dict(ps.list_files(cfg))
+    assert files["a.py"] == "code"
+    assert "vendor/v.py" not in files
+    assert files["glavy/g.md"] == "text"
+    assert files["docs/wiki/w.md"] == "wiki"
+
+
+def test_empty_paths_disables_kind(tmp_path):
+    (tmp_path / "a.md").write_text("x", encoding="utf-8")
+    cfg = {"id": "p", "root": str(tmp_path), "text": {"paths": [], "exts": [".md"]}}
+    assert ps.list_files(cfg) == []
+
+
+def test_out_of_root_symlink_skipped(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("текст " * 100, encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("секрет " * 100, encoding="utf-8")
+    try:
+        os.symlink(outside, root / "escape.md")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink недоступен")
+    cfg = ps.default_config("p", str(root), ["text"])
+    files = dict(ps.list_files(cfg))
+    assert "a.md" in files and "escape.md" not in files
+
+
+def test_posix_backslash_name_preserved(tmp_path, monkeypatch):
+    # на POSIX «\» — обычный символ имени; нормализация разделителей только на Windows
+    if os.name == "nt":
+        pytest.skip("обратный слэш в имени файла — только POSIX")
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a\\b.md").write_text("текст " * 100, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+    assert "a\\b.md" in dict(ps.list_files(cfg))
+
+
 def test_git_root_name_ending_with_newline(tmp_path):
     # каталог "project\n": git печатает toplevel + перевод строки, срезать можно ровно один
+    if os.name == "nt":
+        pytest.skip("перевод строки в имени каталога недоступен на Windows")
     if not shutil.which("git"):
         pytest.skip("git недоступен")
     d = tmp_path / "project\n"

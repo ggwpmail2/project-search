@@ -193,3 +193,97 @@ def test_same_root_different_projects_get_own_db(tmp_path, monkeypatch, fake_mod
     assert db.execute("select count(*) from files").fetchone()[0] == 1
     assert db.execute("select count(*) from chunks").fetchone()[0] >= 1
     db.close()
+
+
+def test_scan_failure_preserves_index(project, monkeypatch):
+    ps.update(project)
+    db = ps.db_for(project)
+    before = db.execute("select count(*) from chunks").fetchone()[0]
+    db.close()
+
+    def boom(cfg):
+        raise OSError("корень недоступен")
+
+    monkeypatch.setattr(ps, "list_files", boom)
+    with pytest.raises(OSError):
+        ps.update(project)  # сбой обхода бросает ДО удалений — индекс цел
+    db = ps.db_for(project)
+    assert db.execute("select count(*) from chunks").fetchone()[0] == before
+    assert db.execute("select count(*) from files").fetchone()[0] == 1
+    db.close()
+
+
+def test_readonly_sees_open_writer_commit(project):
+    ps.update(project)
+    dbpath = ps.db_path(project)
+    size_before = dbpath.stat().st_size
+    w = ps.db_for(project)  # writer-соединение остаётся открытым (WAL не чекапоинтится)
+    w.execute("insert into files values('extra.md','text',0)")
+    w.commit()
+    ro = ps.db_for(project, readonly=True)
+    paths = {r[0] for r in ro.execute("select path from files")}
+    assert "extra.md" in paths  # mode=ro видит committed-данные открытого писателя
+    ro.close()
+    w.close()
+    assert dbpath.stat().st_size == size_before  # чтение/чтение-WAL не писало main-DB
+
+
+def test_fts_rowids_match_chunks_both_tables(tmp_path, monkeypatch, fake_model):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
+    (root / "b.py").write_text("def handler():\n    return 1\n" * 30, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["code", "text"])
+    ps.update(cfg)
+    db = ps.db_for(cfg)
+    chunk_kind = dict(db.execute("select rowid, kind from chunks"))
+    for kind, table in (("code", "fts_code"), ("text", "fts_text")):
+        fts_rows = {r[0] for r in db.execute(f"select rowid from {table}")}
+        assert fts_rows == {rid for rid, k in chunk_kind.items() if k == kind}
+    db.close()
+
+
+def test_concurrent_updates_serialized(project):
+    # best-effort: flock на per-index lock не даёт писателям переплетаться
+    import threading
+
+    ps.update(project)
+    (Path(project["root"]) / "a.md").write_text(
+        "# Параллель\n" + "данные " * 300, encoding="utf-8"
+    )
+    errs = []
+
+    def worker():
+        try:
+            ps.update(project)
+        except Exception as e:  # noqa: BLE001 — тест должен поймать любой сбой
+            errs.append(e)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs
+    db = ps.db_for(project)
+    assert db.execute("select count(*) from files").fetchone()[0] == 1
+    assert db.execute("select count(*) from chunks").fetchone()[0] >= 1
+    assert (
+        db.execute("select count(*) from chunks").fetchone()[0]
+        == db.execute("select count(*) from fts_text").fetchone()[0]
+    )
+    db.close()
+
+
+def test_embed_rejects_tiny_norm(monkeypatch):
+    # [1e-38, 0] — денормальная норма: отвергается ДО деления, без предупреждений
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _Resp(
+            {"data": [{"index": 0, "embedding": [1e-38, 0.0]}]}
+        ),
+    )
+    with pytest.raises(RuntimeError):
+        ps.embed(["a"])

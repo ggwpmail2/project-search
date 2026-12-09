@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -252,3 +253,48 @@ def test_notes_surface_last_index_error(project):
     idx.error = "Сервер эмбеддингов не отвечает"
     notes, hits = idx.search("текст", k=3, kind="text")
     assert idx.error in notes and hits
+
+
+def test_path_filter_finds_outside_pool(tmp_path, monkeypatch, fake_model):
+    # path-фильтр применяется ДО пула/лимита: файл в path находится вне топ-POOL
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "POOL", 1)
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# A\n" + "слово " * 100, encoding="utf-8")
+    (root / "b.md").write_text("# B\n" + "слово " * 100, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+
+    def fake_embed(texts):
+        # a.md ближе к запросу, чем b.md → без path-фильтра b.md выпал бы из POOL=1
+        out = []
+        for t in texts:
+            if "| query:" in t:
+                out.append([1.0, 0.0])
+            elif "title: A" in t:
+                out.append([0.9, 0.1])
+            else:
+                out.append([0.1, 0.9])
+        a = np.array(out, dtype=np.float32)
+        return a / np.linalg.norm(a, axis=1, keepdims=True)
+
+    monkeypatch.setattr(ps, "embed", fake_embed)
+    ps.update(cfg)
+    _, hits = ps.Index(cfg).search("слово", k=10, path="b.md")
+    assert hits and all("b.md" in h[2] for h in hits)
+
+
+def test_same_size_edit_invalidates_matrix_cache(project):
+    ps.update(project)
+    idx = ps.Index(project)
+    _, h1 = idx.search("текст", k=3, kind="text", refresh=False)
+    assert h1 and h1[0][5] == "Раздел"
+    old = "# Раздел\n" + "текст " * 200
+    new = "# Другое\n" + "текст " * 200
+    assert len(old) == len(
+        new
+    )  # та же длина → то же число кусков и rowid могут совпасть
+    (Path(project["root"]) / "a.md").write_text(new, encoding="utf-8")
+    ps.update(project)  # generation растёт на каждый committed update
+    _, h2 = idx.search("текст", k=3, kind="text", refresh=False)
+    assert h2 and h2[0][5] == "Другое"  # кэш матрицы пересчитан по generation

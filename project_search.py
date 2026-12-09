@@ -58,22 +58,44 @@ DEFAULTS = {"code": CODE, "text": TEXT, "wiki": WIKI}
 
 
 def cache_dir() -> Path:
+    """Абсолютный путь кеша. Каталог не создаёт: только write-пути вызывают _ensure_cache_dir."""
     d = os.environ.get("PROJECT_SEARCH_HOME")
     if d:
-        p = Path(d)
+        p = Path(os.path.abspath(d))
     elif os.name == "nt":
         p = Path(os.environ["LOCALAPPDATA"]) / "project-search"
     else:
         p = Path.home() / ".cache" / "project-search"
+    return p
+
+
+def _ensure_cache_dir() -> Path:
+    p = cache_dir()
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+@contextlib.contextmanager
+def _index_lock(cfg):
+    """Эксклюзивный lock на время всего refresh'а индекса (discovery → commit)."""
+    name = db_path(cfg).name + ".lock"
+    with (_ensure_cache_dir() / name).open("a", encoding="utf-8") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 @contextlib.contextmanager
 def _registry_lock():
     """Эксклюзивный lock на время чтения-изменения-записи реестра.
     shortcut: msvcrt.LK_LOCK на Windows ждёт ~100 с и бросает OSError, а не висит."""
-    with (cache_dir() / "registry.lock").open("a", encoding="utf-8") as f:
+    with (_ensure_cache_dir() / "registry.lock").open("a", encoding="utf-8") as f:
         if os.name == "nt":
             import msvcrt
 
@@ -91,7 +113,7 @@ def load_registry() -> dict[str, dict]:
 
 
 def save_registry(reg: dict[str, dict]) -> None:
-    f = cache_dir() / "registry.json"
+    f = _ensure_cache_dir() / "registry.json"
     # уникальный tmp в той же папке: конкурентные сохранения не делят один путь
     fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=f.name + ".", suffix=".tmp")
     try:
@@ -202,9 +224,30 @@ def _git_candidates(root: str) -> list[str] | None:
     return list(dict.fromkeys(n for n in names if n))
 
 
+def _kind_section(kind: str, sec: dict) -> dict:
+    """Секция вида с дефолтами: опущенные exts/exclude/max_file/paths — из DEFAULTS.
+    Пустые paths оставляем пустыми: такой вид не даёт файлов (выключен), а не падает."""
+    merged = {**DEFAULTS[kind], **sec}
+    merged["exts"] = list(merged["exts"])
+    merged["paths"] = list(merged["paths"])
+    merged["rx"] = re.compile(merged["exclude"])
+    return merged
+
+
+def _escapes(root_real: str, p: str) -> bool:
+    """Реальный путь p уходит за realpath(root): симлинк/«..» за пределы корня."""
+    rp = os.path.realpath(p)
+    return rp != root_real and not rp.startswith(root_real + os.sep)
+
+
 def _walk(root: str):
-    """Ход-обход: пропуск только dot-каталогов; kind-specific excludes — на маршрутизации файла."""
-    for d, subdirs, names in os.walk(root):
+    """Ход-обход: пропуск только dot-каталогов; kind-specific excludes — на маршрутизации файла.
+    Недоступная подпапка — ошибка, а не молчаливый пропуск (иначе файлы там «исчезнут»)."""
+
+    def _onerr(err):
+        raise err
+
+    for d, subdirs, names in os.walk(root, onerror=_onerr):
         rel = os.path.relpath(d, root).replace(os.sep, "/")
         rel = "" if rel == "." else rel + "/"
         subdirs[:] = [s for s in subdirs if not s.startswith(".")]
@@ -214,17 +257,25 @@ def _walk(root: str):
 def list_files(cfg: dict) -> list[tuple[str, str]]:
     """Все файлы проекта как (relpath с «/», kind); вид — первый совпавший в порядке KINDS."""
     root = cfg["root"]
-    sections = [(k, cfg[k], re.compile(cfg[k]["exclude"])) for k in KINDS if k in cfg]
+    if not os.path.isdir(root):
+        raise OSError(f"корень проекта недоступен: {root}")
+    root_real = os.path.realpath(root)
+    sections = [(k, _kind_section(k, cfg[k])) for k in KINDS if k in cfg]
     candidates = _git_candidates(root)
     if candidates is None:
         candidates = _walk(root)
     out = []
     for f in candidates:
-        f = f.replace("\\", "/")
+        if (
+            os.sep == "\\"
+        ):  # только Windows: нормализуем разделители; на POSIX «\» — обычный символ
+            f = f.replace("\\", "/")
         p = os.path.join(root, f)
+        if _escapes(root_real, p):
+            continue  # симлинк/путь за пределы корня — пропустить
         size = None
-        for kind, sec, rx in sections:
-            if not f.endswith(tuple(sec["exts"])) or rx.search(f):
+        for kind, sec in sections:
+            if not f.endswith(tuple(sec["exts"])) or sec["rx"].search(f):
                 continue
             if size is None:
                 if not os.path.isfile(p):
@@ -436,17 +487,18 @@ def embed(texts, shrink=3):
         [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
         dtype=np.float32,
     )
-    with np.errstate(over="ignore", invalid="ignore"):
-        norms = np.linalg.norm(v, axis=1)
-        out = v / norms[:, None]
-    # [1e30, 0] конечен, но норма переполняется в inf, а деление даёт нулевой вектор —
-    # ловим обе стадии: исходные нормы и уже нормализованный результат
+    norms = np.linalg.norm(v, axis=1)
+    # норму проверяем ДО деления: нулевая, переполненная (inf) или денормальная норма
+    # отвергается сразу — деление на них дало бы NaN/нулевой вектор или предупреждение
     if (
         not np.all(np.isfinite(v))
         or np.any(norms == 0)
-        or not np.all(np.isfinite(out))
-        or np.any(np.linalg.norm(out, axis=1) == 0)
+        or np.any(~np.isfinite(norms))
+        or np.any(norms < np.finfo(np.float32).tiny)
     ):
+        raise RuntimeError("сервер эмбеддингов вернул нулевой или некорректный вектор")
+    out = v / norms[:, None]
+    if not np.all(np.isfinite(out)) or np.any(np.linalg.norm(out, axis=1) == 0):
         raise RuntimeError("сервер эмбеддингов вернул нулевой или некорректный вектор")
     return out
 
@@ -478,21 +530,20 @@ def db_path(cfg: dict) -> Path:
 
 
 def db_for(cfg: dict, readonly: bool = False) -> sqlite3.Connection | None:
-    """readonly=True — индекс открывается только для чтения; нет файла — None."""
+    """readonly=True — индекс открывается только для чтения (mode=ro); нет файла — None."""
     path = db_path(cfg)
     if readonly:
         if not path.exists():
             return None
-        # shortcut: immutable=1 не создаёт сайдкаров (-wal/-shm) и не берёт локов, но читает
-        # последнее чекапоинченное состояние: параллельная CLI-индексация видна только после
-        # чекапоинта — для локальной панели Этапа 1 это приемлемо. Апгрейд: общее read-
-        # соединение на serve или checkpoint по завершении index.
+        # mode=ro (без immutable): скоординированное read-соединение видит committed-данные
+        # параллельного писателя; сам ничего не пишет (main-DB не меняется).
         return sqlite3.connect(
-            path.as_uri() + "?mode=ro&immutable=1",
+            path.as_uri() + "?mode=ro",
             uri=True,
             timeout=60,
             check_same_thread=False,
         )
+    _ensure_cache_dir()
     db = sqlite3.connect(path, timeout=60, check_same_thread=False)
     try:
         db.execute("pragma journal_mode=wal")
@@ -564,76 +615,135 @@ def changes(cfg: dict, db) -> tuple[list[str], set[str], dict]:
     )
 
 
+def progress_path(cfg: dict) -> Path:
+    return Path(str(db_path(cfg)) + ".progress.json")
+
+
+def _write_progress(cfg: dict, state: dict) -> None:
+    """Атомарная публикация прогресса в <db>.progress.json (done/total/error/updated)."""
+    path = progress_path(cfg)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
+            json.dump({**state, "updated": time.time()}, h, ensure_ascii=False)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def _read_progress(cfg: dict) -> dict:
+    """{done,total,error} из прогресс-файла; нет/битый файл — нули/None (без записи)."""
+    p = Path(str(db_path(cfg)) + ".progress.json")
+    try:
+        if not p.exists():
+            return {"done": 0, "total": 0, "error": None}
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return {
+            "done": int(d.get("done") or 0),
+            "total": int(d.get("total") or 0),
+            "error": d.get("error"),
+        }
+    except (OSError, ValueError, TypeError):
+        return {"done": 0, "total": 0, "error": None}
+
+
 def update(
     cfg: dict, progress: dict | None = None, log=lambda *a: None
 ) -> tuple[int, int, int]:
-    db = db_for(cfg)
-    try:
-        changed, gone, current = changes(cfg, db)
-        for f in gone:
-            drop_path(db, f)
-            db.execute("delete from files where path=?", (f,))
-            db.commit()  # per-file commit и для удалений
-        if progress is not None:
-            progress.update(done=0, total=len(changed))
-        n = 0
-        root = cfg["root"]
-        for k, f in enumerate(changed, 1):
-            kind = current[f][0]
-            try:
-                with open(
-                    os.path.join(root, f), encoding="utf-8", errors="replace"
-                ) as fh:
-                    parts = chunks_for(kind, fh.read())
-            except FileNotFoundError:  # исчез между обходом и чтением
-                continue
-            prefix = embed_prefix(kind)
-            rows = []
-            for i in range(0, len(parts), BATCH):
-                part = parts[i : i + BATCH]
-                vecs = embed(
-                    [
-                        prefix + f"title: {head or f} | text: {body}"
-                        for _, _, head, body in part
-                    ]
-                )
-                if len(vecs) != len(
-                    part
-                ):  # молча потерянные чанки + сохранённый mtime = дыра
-                    raise RuntimeError(
-                        f"embed вернул {len(vecs)} векторов на {len(part)} чанков"
+    with _index_lock(
+        cfg
+    ):  # сериализация: discovery → commit не переплетается с другим писателем
+        db = db_for(cfg)
+        state = {"done": 0, "total": 0, "error": None}
+
+        def pub():  # прогресс вспомогателен: сбой записи не должен ронять индексацию
+            with contextlib.suppress(OSError):
+                _write_progress(cfg, state)
+
+        try:
+            changed, gone, current = changes(cfg, db)  # сбой обхода бросает ДО удалений
+            for f in gone:
+                drop_path(db, f)
+                db.execute("delete from files where path=?", (f,))
+                db.commit()  # per-file commit и для удалений
+            state["total"] = len(changed)
+            if progress is not None:
+                progress.update(done=0, total=len(changed))
+            pub()
+            n = 0
+            root = cfg["root"]
+            root_real = os.path.realpath(root)
+            for k, f in enumerate(changed, 1):
+                kind = current[f][0]
+                p = os.path.join(root, f)
+                if _escapes(root_real, p):
+                    continue  # симлинк за пределы корня появился после обхода
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        parts = chunks_for(kind, fh.read())
+                except FileNotFoundError:  # исчез между обходом и чтением
+                    continue
+                prefix = embed_prefix(kind)
+                rows = []
+                for i in range(0, len(parts), BATCH):
+                    part = parts[i : i + BATCH]
+                    vecs = embed(
+                        [
+                            prefix + f"title: {head or f} | text: {body}"
+                            for _, _, head, body in part
+                        ]
                     )
-                rows += [
-                    (f, kind, a, b, head, body, v.tobytes())
-                    for (a, b, head, body), v in zip(part, vecs)
-                ]
-            drop_path(db, f)
-            for row in rows:
-                rowid = db.execute(
-                    "insert into chunks values(?,?,?,?,?,?,?)", row
-                ).lastrowid
+                    if len(vecs) != len(
+                        part
+                    ):  # молча потерянные чанки + сохранённый mtime = дыра
+                        raise RuntimeError(
+                            f"embed вернул {len(vecs)} векторов на {len(part)} чанков"
+                        )
+                    rows += [
+                        (f, kind, a, b, head, body, v.tobytes())
+                        for (a, b, head, body), v in zip(part, vecs)
+                    ]
+                drop_path(db, f)
+                for row in rows:
+                    rowid = db.execute(
+                        "insert into chunks values(?,?,?,?,?,?,?)", row
+                    ).lastrowid
+                    db.execute(
+                        f"insert into {('fts_code' if kind == 'code' else 'fts_text')}(rowid, text) values(?, ?)",
+                        (rowid, fts_row(kind, row[0], row[4], row[5])),
+                    )
                 db.execute(
-                    f"insert into {('fts_code' if kind == 'code' else 'fts_text')}(rowid, text) values(?, ?)",
-                    (rowid, fts_row(kind, row[0], row[4], row[5])),
+                    "insert or replace into files values(?,?,?)",
+                    (f, kind, current[f][1]),
                 )
+                db.commit()
+                n += len(rows)
+                state["done"] = k
+                if progress is not None:
+                    progress["done"] = k
+                pub()
+                log(f"{k}/{len(changed)} файлов")
+            # generation: растёт на каждый committed update — кэш матрицы валиден по нему
+            row = db.execute("select v from meta where k='generation'").fetchone()
+            gen = int(row[0]) + 1 if row else 1
             db.execute(
-                "insert or replace into files values(?,?,?)", (f, kind, current[f][1])
+                "insert or replace into meta values('generation', ?)", (str(gen),)
+            )
+            db.execute(
+                "insert or replace into meta values('updated', ?)", (str(time.time()),)
             )
             db.commit()
-            n += len(rows)
-            if progress is not None:
-                progress["done"] = k
-            log(f"{k}/{len(changed)} файлов")
-        db.execute(
-            "insert or replace into meta values('updated', ?)", (str(time.time()),)
-        )
-        db.commit()
-        return len(changed), len(gone), n
-    except BaseException:
-        db.rollback()  # не дописывать половину файла при ошибке (embed/DB)
-        raise
-    finally:
-        db.close()
+            state.update(done=0, total=0, error=None)  # простаивает
+            pub()
+            return len(changed), len(gone), n
+        except BaseException as e:
+            db.rollback()  # не дописывать половину файла при ошибке (embed/DB)
+            state["error"] = str(e)
+            pub()
+            raise
+        finally:
+            db.close()
 
 
 # --- поиск: вектор + FTS, слияние видов, реранк, вывод (адаптировано из textsearch/codesearch) ---
@@ -717,9 +827,10 @@ class Index:
                 self.progress["total"] = 0
 
     def matrix(self):
-        """(rows, mat): rows = (path,kind,l1,l2,head,body), кэш по (count, max(rowid))."""
-        sig = self.db.execute("select count(*), max(rowid) from chunks").fetchone()
-        if sig != self.sig:
+        """(rows, mat): rows = (path,kind,l1,l2,head,body), кэш по generation из meta."""
+        row = self.db.execute("select v from meta where k='generation'").fetchone()
+        gen = int(row[0]) if row else 0
+        if gen != self.sig:
             rows = self.db.execute(
                 "select rowid, path, kind, l1, l2, head, body, vec from chunks"
             ).fetchall()
@@ -731,15 +842,18 @@ class Index:
                 else np.zeros((0, 768), np.float32)
             )
             self.pos = {r[0]: i for i, r in enumerate(rows)}
-            self.cache, self.sig = ([r[1:7] for r in rows], mat), sig
+            self.cache, self.sig = ([r[1:7] for r in rows], mat), gen
         return self.cache
 
-    def _rrf(self, kind, rows, order, query):
-        """RRF вида (позиция матрицы -> вес): топ-POOL векторов вида + лексика bm25."""
+    def _rrf(self, kind, rows, order, query, path=""):
+        """RRF вида (позиция матрицы -> вес): топ-POOL векторов вида + лексика bm25.
+        path-фильтр применяется ДО пула/лимита, чтобы файл в path нашёлся и вне топ-POOL."""
         fused, r = {}, 0
         for i in order:
             i = int(i)
             if rows[i][1] != kind:
+                continue
+            if path and path not in rows[i][0]:
                 continue
             r += 1
             if r > POOL:
@@ -750,11 +864,17 @@ class Index:
         if q:
             # отсекаем по виду ДО order by bm25 / limit: text и wiki делят fts_text,
             # иначе wiki-хиты вытеснили бы лексический буст text (и наоборот)
-            matched = self.db.execute(
+            sub = "select rowid from chunks where kind=?"
+            params = [q, kind]
+            if path:
+                sub += " and instr(path, ?) > 0"
+                params.append(path)
+            sql = (
                 f"select rowid from {table} where {table} match ?"
-                f" and rowid in (select rowid from chunks where kind=?) order by bm25({table}) limit ?",
-                (q, kind, POOL),
-            ).fetchall()
+                f" and rowid in ({sub}) order by bm25({table}) limit ?"
+            )
+            params.append(POOL)
+            matched = self.db.execute(sql, params).fetchall()
             for rank, (rowid,) in enumerate(matched, 1):
                 i = self.pos.get(rowid)
                 if i is not None:
@@ -768,6 +888,14 @@ class Index:
             return ["Индекс ещё не создан: project-search index."], []
         if refresh:  # False у JSON API: GET не должен ничего обновлять и писать
             self.refresh()
+        # read-snapshot: matrix и FTS читают одно committed состояние (WAL) на одном соединении
+        self.db.execute("begin")
+        try:
+            return self._search(query, k, kind, path)
+        finally:
+            self.db.execute("commit")
+
+    def _search(self, query, k, kind, path):
         rows, mat = self.matrix()
         notes = []
         if self.progress["total"]:
@@ -786,7 +914,7 @@ class Index:
         kinds = [kind] if kind != "auto" else [x for x in KINDS if x in in_rows]
         fused = {}
         for ckind in kinds:  # auto: суммы RRF всех present-видов, явный — только свой
-            for i, v in self._rrf(ckind, rows, order, query).items():
+            for i, v in self._rrf(ckind, rows, order, query, path).items():
                 fused[i] = fused.get(i, 0) + v
         if not fused:
             return notes, []
@@ -833,13 +961,10 @@ def stats(cfg: dict) -> dict:
         "root": cfg.get("root", ""),
         "db": None,
         "size_mb": 0,
-        "files": {"total": 0, "indexed": 0},
+        "files": {"total": 0, "indexed": 0, "by_kind": {}},
         "chunks": {},
         "updated": None,
         "stale": {"changed": 0, "gone": 0},
-        # shortcut: indexing/error — только для refresh внутри этого процесса, а API
-        # не refresh'ит вовсе; внешняя CLI-индексация в другом процессе не видна.
-        # Апгрейд — progress-файл/сокет, когда serve сам станет владельцем индексации.
         "indexing": {"done": 0, "total": 0},
         "error": None,
     }
@@ -854,6 +979,9 @@ def stats(cfg: dict) -> dict:
             s["files"]["indexed"] = db.execute("select count(*) from files").fetchone()[
                 0
             ]
+            s["files"]["by_kind"] = dict(
+                db.execute("select kind, count(*) from files group by kind")
+            )
             s["chunks"] = dict(
                 db.execute("select kind, count(*) from chunks group by kind")
             )
@@ -865,6 +993,9 @@ def stats(cfg: dict) -> dict:
         finally:
             db.close()
         s["size_mb"] = round(os.path.getsize(p) / 2**20, 2)
+        prog = _read_progress(cfg)  # прогресс/ошибка CLI-писателя из прогресс-файла
+        s["indexing"] = {"done": prog["done"], "total": prog["total"]}
+        s["error"] = prog["error"]
     except Exception as e:  # best-effort: один битый проект не роняет /api/projects
         s["error"] = str(e)
     return s
@@ -917,6 +1048,12 @@ class _ApiHandler(BaseHTTPRequestHandler):
     def _cfg(self, qs: dict) -> dict:
         return resolve_project(qs.get("project", [""])[0] or None)
 
+    def _authorized_host(self) -> bool:
+        # DNS-rebinding: принимаем только loopback-хост и наш порт, иначе 403 до диспатча
+        host = self.headers.get("Host", "").strip()
+        port = str(self.server.server_address[1])
+        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+
     def _static(self, name: str, ctype: str) -> None:
         f = Path(__file__).with_name(name)
         if not f.exists():
@@ -925,6 +1062,9 @@ class _ApiHandler(BaseHTTPRequestHandler):
         self._send(200, ctype, f.read_bytes())
 
     def do_GET(self) -> None:
+        if not self._authorized_host():
+            self._json({"error": "недопустимый Host"}, 403)
+            return
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         try:
@@ -937,7 +1077,12 @@ class _ApiHandler(BaseHTTPRequestHandler):
             elif u.path == "/api/search":
                 self._search(qs)
             elif u.path == "/api/graph":
-                self._json(graph(self._cfg(qs)))
+                try:
+                    self._json(graph(self._cfg(qs)))
+                except SystemExit:
+                    self._json(
+                        graph(None)
+                    )  # без/неизвестного проекта — пустая форма (200)
             else:
                 self._json({"error": f"нет пути: {u.path}"}, 404)
         except SystemExit as e:  # unknown project / не резолвится из cwd
@@ -949,12 +1094,21 @@ class _ApiHandler(BaseHTTPRequestHandler):
         if not (q := qs.get("q", [""])[0]):
             self._json({"error": "нужен параметр q"}, 400)
             return
+        kind = qs.get("kind", [""])[0] or "auto"
+        if kind not in ("auto", *KINDS):
+            self._json(
+                {
+                    "error": f"неизвестный вид: {kind}. Допустимы: auto, {', '.join(KINDS)}"
+                },
+                400,
+            )
+            return
         cfg = self._cfg(qs)
         idx = Index(cfg, readonly=True)  # локальная переменная: API не хранит Index-ы
         try:
             notes, hits = idx.search(
                 q,
-                kind=qs.get("kind", [""])[0] or "auto",
+                kind=kind,
                 path=qs.get("path", [""])[0],
                 refresh=False,  # GET не запускает индексацию и не пишет в БД
             )
@@ -1054,6 +1208,35 @@ def selftest() -> None:
     assert len(cparts) > 1, cparts
     assert fts_query_text("Где шрам у Бейна?") == '"бейн"* OR "шрам"*'
     assert stem("ножницами") == "ножниц" and stem("Бейн") == "Бейн"
+    # RRF на синтетике: мини-индекс с подменёнными эмбеддингами обязан вернуть hit
+    old_embed, old_model = embed, model_id
+    old_home = os.environ.get("PROJECT_SEARCH_HOME")
+    try:
+
+        def _e(texts):
+            a = np.array(
+                [[1.0, 0.0] if "| query:" in t else [1.0, 0.0] for t in texts],
+                dtype=np.float32,
+            )
+            return a / np.linalg.norm(a, axis=1, keepdims=True)
+
+        globals()["embed"], globals()["model_id"] = _e, lambda: "fake"
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["PROJECT_SEARCH_HOME"] = td
+            root = os.path.join(td, "proj")
+            os.mkdir(root)
+            with open(os.path.join(root, "a.md"), "w", encoding="utf-8") as fh:
+                fh.write("# Тема\n" + "слово " * 200)
+            cfg = default_config("p", root, ["text"])
+            update(cfg)
+            _, hits = Index(cfg).search("слово", kind="text")
+            assert hits, "RRF/поиск не вернул hit"
+    finally:
+        globals()["embed"], globals()["model_id"] = old_embed, old_model
+        if old_home is None:
+            os.environ.pop("PROJECT_SEARCH_HOME", None)
+        else:
+            os.environ["PROJECT_SEARCH_HOME"] = old_home
     print("ok")
 
 
@@ -1100,12 +1283,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"проект '{cfg['id']}' добавлен: {cfg['root']} [{kinds}]")
         elif args.cmd == "index":
             changed, gone, chunks = update(resolve_project(args.id), log=_log_progress)
+            print(file=sys.stderr, flush=True)  # завершить строку прогресса
             print(f"файлов изменено {changed}, удалено {gone}, кусков {chunks}")
         elif args.cmd == "status":
             status(resolve_project(args.id))
         elif args.cmd == "search":
             cfg = resolve_project(args.project)
             update(cfg, log=_log_progress)
+            print(file=sys.stderr, flush=True)  # завершить строку прогресса
             print(fmt(*Index(cfg).search(args.query, kind=args.kind, path=args.path)))
         elif args.cmd == "serve":
             print(f"project-search API: http://127.0.0.1:{args.port}")

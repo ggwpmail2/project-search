@@ -54,8 +54,11 @@ FTS-токенизатором и промптом эмбеддингов. Об�
 ### Реестр и индексы
 
 - Реестр: `~/.cache/project-search/registry.json` (id → конфиг). Просто и смотрибельно.
-- Индекс: `~/.cache/project-search/<id>-<model>-<hash>.db`, один на проект; таблица
-  `chunks` получает колонку `kind`.
+- Индекс: `~/.cache/project-search/<hash12>.db`, один на проект (хэш от корня, модели и
+  id проекта); таблица `chunks` получает колонку `kind`.
+- Прогресс индексации: CLI-писатель публикует `<hash12>.db.progress.json` —
+  `{done, total, error, updated}` — атомарной перезаписью; `stats` читает его,
+  сама ничего не пересчитывает.
 - Две FTS-таблицы на сохранение обеих стратегий:
   `fts_code` (tokenize `porter unicode61`, разбивка camelCase в тексте),
   `fts_text` (tokenize `unicode61 remove_diacritics 2`, префиксный стемминг в запросе —
