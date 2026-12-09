@@ -27,3 +27,4 @@ def test_fts_queries():
     assert ps.fts_query_code("Смысловой запрос") == ""  # кириллица не для code-FTS
     assert '"profile"' in ps.fts_query_code("Profile")
     assert ps.fts_query_text("и в на") == ""
+    assert ps.fts_query_text("меня") == ""  # меня — в STOP_TEXT
