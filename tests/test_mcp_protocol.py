@@ -74,8 +74,11 @@ class _EmbedHandler(BaseHTTPRequestHandler):
         pass  # тишина: иначе логи сервера мешают читать вывод теста
 
 
-def _stop_embed(srv):
-    srv.shutdown()  # остановить serve_forever
+def _stop_embed(srv, thread):
+    """shutdown() ждёт цикл serve_forever и висит вечно, если поток не стартовал."""
+    if thread.ident is not None:  # start() прошёл
+        srv.shutdown()
+        thread.join(TIMEOUT)  # serve_forever застревает не у нас: сокет закроем и так
     srv.server_close()  # освободить слушающий сокет
 
 
@@ -83,8 +86,9 @@ def _stop_embed(srv):
 def child_env(tmp_path, monkeypatch):
     """Фейковые эмбеддинги + зарегистрированный и проиндексированный проект; env для подпроцесса."""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
     try:
+        thread.start()
         # EMBED_URL читается при импорте: правим модуль для своего процесса и env — для ребёнка
         url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
         monkeypatch.setattr(ps, "EMBED_URL", url)
@@ -111,11 +115,9 @@ def child_env(tmp_path, monkeypatch):
             "PYTHONIOENCODING": "utf-8",  # кириллица в stdout ребёнка не должна зависеть от локали
         }
         ps.update(ps.add_project("p", str(root), ["text"]))
-    except BaseException:  # упавший setup не оставляет висящий слушатель
-        _stop_embed(srv)
-        raise
-    yield env
-    _stop_embed(srv)
+        yield env  # pytest закрывает генератор после теста — cleanup ниже отработает и здесь
+    finally:  # слушатель и поток не переживают фикстуру ни при каком исходе setup
+        _stop_embed(srv, thread)
 
 
 class RpcClient:
@@ -155,20 +157,32 @@ class RpcClient:
             pytest.fail(f"шум в stdout MCP-сервера: {line!r} ({e})")
         if not isinstance(got, dict) or got.get("jsonrpc") != "2.0":
             pytest.fail(f"не JSON-RPC 2.0 в stdout MCP-сервера: {line!r}")
-        if "method" in got:  # уведомление (или запрос) сервера
+        if "method" in got:
+            if not isinstance(got["method"], str) or not got["method"]:
+                pytest.fail(f"уведомление без method: {line!r}")
+            if "id" in got:  # запрос сервера: клиент на него не отвечает — вешаем не мы
+                pytest.fail(f"неожиданный запрос от сервера: {line!r}")
             return got
-        if "id" not in got or ("result" not in got and "error" not in got):
-            pytest.fail(f"ответ без id и result/error: {line!r}")
+        if "id" not in got or ("result" in got) == ("error" in got):
+            pytest.fail(f"ответ без id либо с result и error сразу: {line!r}")
         return got
 
+    def _too_late(self, what):
+        pytest.fail(
+            f"сервер не ответил ({what}) за {TIMEOUT} с: {''.join(self.err)[:2000]}"
+        )
+
     def _line(self, deadline, what):
-        """Один абсолютный дедлайн на запрос: болтливый сервер не продлевает ожидание."""
+        """Один абсолютный дедлайн на запрос: болтливый сервер его не продлевает."""
+        left = deadline - time.monotonic()
+        if (
+            left <= 0
+        ):  # очередь может быть полна и после дедлайна — читаем до, а не после
+            self._too_late(what)
         try:
-            return self.lines.get(timeout=max(deadline - time.monotonic(), 0.001))
+            return self.lines.get(timeout=left)
         except queue.Empty:
-            pytest.fail(
-                f"сервер не ответил ({what}) за {TIMEOUT} с: {''.join(self.err)[:2000]}"
-            )
+            self._too_late(what)
 
     def call(self, msg_id, method, params=None):
         msg = {"jsonrpc": "2.0", "id": msg_id, "method": method}
