@@ -1,3 +1,6 @@
+import json
+
+import numpy as np
 import pytest
 
 import project_search as ps
@@ -20,9 +23,29 @@ def multi(tmp_path, monkeypatch, fake_model):
     return ps.default_config("p", str(root), ["code", "text"])
 
 
+class _Resp:
+    """Фейковый ответ urlopen для rerank-ответов."""
+
+    def __init__(self, payload):
+        self._b = json.dumps(payload).encode()
+
+    def read(self):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _urlopen(payload):
+    return lambda req, timeout=None: _Resp(payload)
+
+
 def test_text_search(project):
     ps.update(project)
-    notes, hits = ps.Index(project).search("текст", k=3, kind="text")
+    _, hits = ps.Index(project).search("текст", k=3, kind="text")
     assert hits and hits[0][1] == "text" and hits[0][2] == "a.md"
 
 
@@ -43,12 +66,42 @@ def test_fmt_has_kind_and_lines():
     assert "a.md:1-3" in out and "[text]" in out and "Раздел" in out and "note" in out
 
 
+def test_k_zero_returns_no_hits(project):
+    ps.update(project)
+    _, hits = ps.Index(project).search("текст", k=0, kind="text")
+    assert hits == []
+
+
 def test_hit_shape_and_raw_cosine_score(project):
     ps.update(project)
     _, hits = ps.Index(project).search("текст", k=5, kind="text")
-    score, kind, path, l1, l2, head, body = hits[0]
+    score, kind, path, l1, l2, head, _body = hits[
+        0
+    ]  # 7-кортеж: (score,kind,path,l1,l2,head,body)
     assert isinstance(score, float) and -1.0 <= score <= 1.0
     assert kind == "text" and path == "a.md" and head == "Раздел" and l1 <= l2
+
+
+def test_score_is_known_cosine(tmp_path, monkeypatch):
+    # куски нормализованы на записи → score = скалярное произведение = косинус
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "model_id", lambda: "fake")
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# S\n" + "слово " * 50, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+
+    def fake_embed(texts):
+        # вектор запроса [0.6,0.8] и вектор куска [1,0] оба единичные → dot = 0.6
+        return np.array(
+            [[0.6, 0.8] if "| query:" in t else [1.0, 0.0] for t in texts],
+            dtype=np.float32,
+        )
+
+    monkeypatch.setattr(ps, "embed", fake_embed)
+    ps.update(cfg)
+    _, hits = ps.Index(cfg).search("слово", k=3, kind="text")
+    assert hits and all(abs(h[0] - 0.6) < 1e-6 for h in hits)
 
 
 def test_explicit_kind_isolates(multi):
@@ -60,13 +113,11 @@ def test_explicit_kind_isolates(multi):
     assert text and all(h[1] == "text" for h in text)
 
 
-def test_auto_merges_present_kinds(multi):
+def test_auto_merges_both_indexed_kinds(multi):
+    # в multi проиндексированы code и text — auto обязан вернуть оба вида
     ps.update(multi)
     _, hits = ps.Index(multi).search("текст", k=20, kind="auto")
-    assert any(h[1] == "text" for h in hits) and {h[1] for h in hits} <= {
-        "code",
-        "text",
-    }
+    assert {"code", "text"} <= {h[1] for h in hits}
 
 
 def test_path_filter(multi):
@@ -83,6 +134,61 @@ def test_rerank_reorders(multi, monkeypatch):
     monkeypatch.setattr(ps, "rerank", lambda q, docs: list(range(len(docs)))[::-1])
     _, rev = idx.search("текст", k=10, kind="text")
     assert len(rev) == len(base) and rev[0][2] == base[-1][2]
+
+
+# битые ответы: не хватает relevance_score, индекс не целочисленный, индексы вне диапазона
+BAD_RERANK = [
+    {"results": [{"index": 0}, {"index": 1}]},
+    {
+        "results": [
+            {"index": "0", "relevance_score": 1.0},
+            {"index": "1", "relevance_score": 0.5},
+        ]
+    },
+    {
+        "results": [
+            {"index": 7, "relevance_score": 1.0},
+            {"index": 8, "relevance_score": 0.5},
+        ]
+    },
+]
+
+
+@pytest.mark.parametrize("payload", BAD_RERANK)
+def test_rerank_malformed_returns_none(monkeypatch, payload):
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(ps.urllib.request, "urlopen", _urlopen(payload))
+    assert ps.rerank("q", ["d0", "d1", "d2", "d3"]) is None
+
+
+def test_rerank_valid_permutation(monkeypatch):
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        _urlopen(
+            {
+                "results": [
+                    {"index": 0, "relevance_score": 0.2},
+                    {"index": 1, "relevance_score": 0.9},
+                ]
+            }
+        ),
+    )
+    assert ps.rerank("q", ["d0", "d1"]) == [1, 0]
+
+
+@pytest.mark.parametrize("payload", BAD_RERANK)
+def test_search_falls_back_to_vector_when_rerank_broken(multi, monkeypatch, payload):
+    ps.update(multi)
+    idx = ps.Index(multi)
+    _, base = idx.search(
+        "текст", k=10, kind="text"
+    )  # rerank выключен → векторный порядок
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(ps.urllib.request, "urlopen", _urlopen(payload))
+    _, hits = idx.search("текст", k=10, kind="text")
+    assert [(h[2], h[3]) for h in hits] == [(h[2], h[3]) for h in base]
 
 
 def test_notes_surface_last_index_error(project):

@@ -619,7 +619,7 @@ def update(
 
 
 def rerank(query: str, docs: list[str]):
-    """Порядок индексов docs по релевантности или None (выключен/недоступен — молча)."""
+    """Порядок индексов docs по релевантности или None (выключен/битый ответ — молча)."""
     if not RERANK_URL or RERANK_URL == "0" or not docs:
         return None
     req = urllib.request.Request(
@@ -630,9 +630,25 @@ def rerank(query: str, docs: list[str]):
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             results = json.load(r)["results"]
-    except (urllib.error.URLError, ConnectionError, TimeoutError, KeyError, ValueError):
+        order = [
+            x["index"] for x in sorted(results, key=lambda x: -x["relevance_score"])
+        ]
+    except (
+        urllib.error.URLError,
+        ConnectionError,
+        TimeoutError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
         return None
-    return [x["index"] for x in sorted(results, key=lambda x: -x["relevance_score"])]
+    # индекс обязан быть целым, а все индексы — полной перестановкой 0..n-1: иначе
+    # top[j] ниже дал бы IndexError/дубликаты или тихо потерял куски
+    if any(type(i) is not int for i in order) or sorted(order) != list(
+        range(len(docs))
+    ):
+        return None
+    return order
 
 
 class Index:
@@ -703,14 +719,16 @@ class Index:
         table = "fts_code" if kind == "code" else "fts_text"
         q = fts_query_code(query) if kind == "code" else fts_query_text(query)
         if q:
+            # отсекаем по виду ДО order by bm25 / limit: text и wiki делят fts_text,
+            # иначе wiki-хиты вытеснили бы лексический буст text (и наоборот)
             matched = self.db.execute(
-                f"select rowid from {table} where {table} match ? order by bm25({table}) limit ?",
-                (q, POOL),
+                f"select rowid from {table} where {table} match ?"
+                f" and rowid in (select rowid from chunks where kind=?) order by bm25({table}) limit ?",
+                (q, kind, POOL),
             ).fetchall()
             for rank, (rowid,) in enumerate(matched, 1):
                 i = self.pos.get(rowid)
-                # text и wiki делят fts_text: к виду относим только его строки
-                if i is not None and rows[i][1] == kind:
+                if i is not None:
                     fused[i] = fused.get(i, 0) + FTS_WEIGHT / (RRF_K + rank)
         return fused
 
@@ -749,14 +767,14 @@ class Index:
             ranked = [top[j] for j in new] + ranked[RERANK_N:]
         hits, per = [], {}
         for i in ranked:
+            if len(hits) >= k:
+                break
             key = (rows[i][0], rows[i][4])  # у кода head "" → кап на файл
             if per.get(key, 0) >= PER_SECTION:
                 continue
             per[key] = per.get(key, 0) + 1
             p, ckind, l1, l2, head, body = rows[i]
             hits.append((float(scores[i]), ckind, p, l1, l2, head, body))
-            if len(hits) >= k:
-                break
         return notes, hits
 
 
