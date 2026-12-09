@@ -1,5 +1,6 @@
 """project-search: единый движок поиска по проектам (код, тексты, wiki)."""
 
+import argparse
 import contextlib
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -795,3 +797,134 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
         for s, kind, p, a, b, head, body in hits
     ]
     return "\n\n".join(notes + out) or "Ничего не найдено."
+
+
+# --- CLI (адаптировано из textsearch/codesearch) ---
+
+
+def status(cfg: dict) -> None:
+    db = db_for(cfg)
+    try:
+        files, chunks_n = db.execute(
+            "select (select count(*) from files), (select count(*) from chunks)"
+        ).fetchone()
+        upd = db.execute("select v from meta where k='updated'").fetchone()
+        kinds = db.execute(
+            "select kind, count(distinct path), count(*) from chunks group by kind"
+        ).fetchall()
+        changed, gone, current = changes(cfg, db)
+        try:
+            embed(["ping"])
+            alive = "работает"
+        except EmbedDown:
+            alive = "НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+        rr = (
+            "отключён"
+            if RERANK_URL in ("", "0")
+            else (
+                "работает"
+                if rerank("ping", ["ping"]) is not None
+                else "НЕ ОТВЕЧАЕТ, запусти сервер реранкера"
+            )
+        )
+        when = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(float(upd[0])))
+            if upd
+            else "никогда"
+        )
+        path = db_path(cfg)
+        kinds_line = (
+            "; ".join(f"{k}: {f} файлов, {c} кусков" for k, f, c in kinds) or "—"
+        )
+        print(
+            f"проект:      {cfg['id']} — {cfg['root']}\n"
+            f"индекс:      {path} ({os.path.getsize(path) / 2**20:.0f} МБ)\n"
+            f"файлов:      {files} из {len(current)}, кусков {chunks_n}\n"
+            f"по видам:    {kinds_line}\n"
+            f"обновлён:    {when}\n"
+            f"устарело:    изменённых {len(changed)}, удалённых {len(gone)}\n"
+            f"эмбеддинги:  {EMBED_URL} ({model_id()}) — {alive}\n"
+            f"реранкер:    {RERANK_URL} — {rr}"
+        )
+    finally:
+        db.close()
+
+
+def selftest() -> None:
+    text = "# Канон\n## Бейн\nшрам на ладони\n\nГлава первая. Лес\n" + "\n".join(
+        f"абзац {i} " * 30 for i in range(20)
+    )
+    parts = chunks_text(text)
+    assert parts[0][2] == "Канон" and parts[1][2] == "Канон › Бейн", parts[:2]
+    assert all(p[2] == "Глава первая. Лес" for p in parts[2:]) and len(parts) > 3
+    assert all(parts[i][0] <= parts[i - 1][1] for i in range(3, len(parts))), (
+        "нет перекрытия"
+    )
+    assert chunks_for("wiki", text) == parts  # wiki режется как текст
+    code = "\n".join(["class Foo:", "    def bar(self):", "        return 1"] * 20)
+    cparts = chunks_code(code)
+    assert cparts[0][:2] == (0, 0) and "class Foo" in cparts[0][3], cparts[0]
+    assert len(cparts) > 1, cparts
+    assert fts_query_text("Где шрам у Бейна?") == '"бейн"* OR "шрам"*'
+    assert stem("ножницами") == "ножниц" and stem("Бейн") == "Бейн"
+    print("ok")
+
+
+def _log_progress(msg: str) -> None:
+    print(msg, end="\r", file=sys.stderr, flush=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="project-search", description="поиск по проектам: код, тексты, wiki"
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    add = sub.add_parser("add", help="зарегистрировать проект (без индексации)")
+    add.add_argument("--id", default="", help="по умолчанию — имя папки проекта")
+    add.add_argument("--root", default="", help="по умолчанию — текущая папка")
+    add.add_argument(
+        "--kind",
+        dest="kinds",
+        action="append",
+        metavar="KIND",
+        help="вид: code|text|wiki, повторяемо; по умолчанию code",
+    )
+    for name, help_ in (
+        ("index", "обновить индекс"),
+        ("status", "состояние индекса и серверов"),
+    ):
+        s = sub.add_parser(name, help=help_)
+        s.add_argument("id", nargs="?", help="по умолчанию — проект по текущей папке")
+    s = sub.add_parser("search", help="гибридный поиск")
+    s.add_argument("query")
+    s.add_argument("--project", help="по умолчанию — проект по текущей папке")
+    s.add_argument("--kind", default="auto", choices=("auto", *KINDS))
+    s.add_argument(
+        "--path", default="", help="только файлы, чей путь содержит подстроку"
+    )
+    sub.add_parser("selftest", help="самопроверка движка")
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == "add":
+            cfg = add_project(args.id, args.root or os.getcwd(), args.kinds or ["code"])
+            kinds = ", ".join(k for k in KINDS if k in cfg)
+            print(f"проект '{cfg['id']}' добавлен: {cfg['root']} [{kinds}]")
+        elif args.cmd == "index":
+            changed, gone, chunks = update(resolve_project(args.id), log=_log_progress)
+            print(f"файлов изменено {changed}, удалено {gone}, кусков {chunks}")
+        elif args.cmd == "status":
+            status(resolve_project(args.id))
+        elif args.cmd == "search":
+            cfg = resolve_project(args.project)
+            update(cfg, log=_log_progress)
+            print(fmt(*Index(cfg).search(args.query, kind=args.kind, path=args.path)))
+        else:
+            selftest()
+    except EmbedDown as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
