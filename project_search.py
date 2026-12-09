@@ -916,16 +916,21 @@ class _ApiHandler(BaseHTTPRequestHandler):
     def _cfg(self, qs: dict) -> dict:
         return resolve_project(qs.get("project", [""])[0] or None)
 
+    def _static(self, name: str, ctype: str) -> None:
+        f = Path(__file__).with_name(name)
+        if not f.exists():
+            self._json({"error": f"нет файла: {name}"}, 404)
+            return
+        self._send(200, ctype, f.read_bytes())
+
     def do_GET(self) -> None:
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         try:
             if u.path == "/":
-                panel = Path(__file__).with_name("panel.html")
-                if not panel.exists():
-                    self._json({"error": "panel.html не найден"}, 404)
-                    return
-                self._send(200, "text/html; charset=utf-8", panel.read_bytes())
+                self._static("panel.html", "text/html; charset=utf-8")
+            elif u.path == "/panel.js":
+                self._static("panel.js", "text/javascript; charset=utf-8")
             elif u.path == "/api/projects":
                 self._json({"projects": all_stats()})
             elif u.path == "/api/search":

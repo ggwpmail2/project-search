@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.parse
@@ -85,8 +87,37 @@ def test_panel_served(project):
     try:
         html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
         assert "Проекты" in html and "Поиск" in html and "Графы" in html
+        assert 'src="panel.js"' in html
+        js = urllib.request.urlopen(f"http://127.0.0.1:{port}/panel.js")
+        assert "text/javascript" in js.headers["content-type"]
     finally:
         srv.shutdown()
+        srv.server_close()
+
+
+def test_panel_row_cells():
+    # рендер строки таблицы проектов проверяется без браузера: node требует panel.js
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    panel = str(Path(__file__).resolve().parents[1] / "panel.js")
+    code = (
+        f"const {{projectRowCells}} = require({json.dumps(panel)});"
+        "console.log(JSON.stringify(projectRowCells("
+        "{id:'p',root:'/srv/proj',files:{total:5,indexed:3},"
+        "chunks:{text:12,code:2},size_mb:1.5,updated:null,error:null})));"
+    )
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == [
+        "p",
+        "/srv/proj",
+        "5 / 3",
+        "text: 12; code: 2",
+        "1.5",
+        "—",
+        "",
+    ]
 
 
 def test_http_bad_requests(project):
