@@ -178,6 +178,42 @@ def test_rerank_valid_permutation(monkeypatch):
     assert ps.rerank("q", ["d0", "d1"]) == [1, 0]
 
 
+def test_rerank_rejects_boolean_score(monkeypatch):
+    # True/False — подвид int, но не настоящий score: порядок по ним бессмысленен
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        _urlopen(
+            {
+                "results": [
+                    {"index": 0, "relevance_score": True},
+                    {"index": 1, "relevance_score": False},
+                ]
+            }
+        ),
+    )
+    assert ps.rerank("q", ["d0", "d1"]) is None
+
+
+@pytest.mark.parametrize("score", [float("nan"), float("inf"), float("-inf")])
+def test_rerank_rejects_nonfinite_score(monkeypatch, score):
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    monkeypatch.setattr(
+        ps.urllib.request,
+        "urlopen",
+        _urlopen(
+            {
+                "results": [
+                    {"index": 0, "relevance_score": score},
+                    {"index": 1, "relevance_score": 0.5},
+                ]
+            }
+        ),
+    )
+    assert ps.rerank("q", ["d0", "d1"]) is None
+
+
 @pytest.mark.parametrize("payload", BAD_RERANK)
 def test_search_falls_back_to_vector_when_rerank_broken(multi, monkeypatch, payload):
     ps.update(multi)

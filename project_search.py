@@ -3,6 +3,7 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -630,6 +631,7 @@ def rerank(query: str, docs: list[str]):
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             results = json.load(r)["results"]
+        scores = [x["relevance_score"] for x in results]
         order = [
             x["index"] for x in sorted(results, key=lambda x: -x["relevance_score"])
         ]
@@ -642,8 +644,13 @@ def rerank(query: str, docs: list[str]):
         ValueError,
     ):
         return None
-    # индекс обязан быть целым, а все индексы — полной перестановкой 0..n-1: иначе
-    # top[j] ниже дал бы IndexError/дубликаты или тихо потерял куски
+    # score обязан быть конечным int/float: bool — подвид int, а NaN/Inf дали бы
+    # бессмысленный порядок; индексы — целые и полная перестановка 0..n-1
+    if any(
+        not isinstance(s, (int, float)) or isinstance(s, bool) or not math.isfinite(s)
+        for s in scores
+    ):
+        return None
     if any(type(i) is not int for i in order) or sorted(order) != list(
         range(len(docs))
     ):
