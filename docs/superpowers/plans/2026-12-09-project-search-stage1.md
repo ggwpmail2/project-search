@@ -47,7 +47,7 @@
   - `load_registry() -> dict[str, dict]`, `save_registry(reg: dict[str, dict]) -> None`
   - `default_config(pid: str, root: str, kinds: list[str]) -> dict`
   - `add_project(pid: str, root: str, kinds: list[str], config: dict | None = None) -> dict`
-  - `resolve_project(pid: str | None, cwd: str | None = None) -> dict`
+  - `resolve_project(pid: str | None, cwd: str | None = None, reg: dict | None = None) -> dict`
   - `list_files(cfg: dict) -> list[tuple[str, str]]` — `(relpath with "/", kind)`
 
 - [ ] **Step 1: Create `pyproject.toml`, lock, and write the failing tests**
@@ -398,7 +398,7 @@ Expected: FAIL (`AttributeError: main`)
 
 - [ ] **Step 3: Implement CLI and wrappers**
 
-`argparse` with `add --id --root --kind` (`action="append"`, default `["code"]`, repeatable), `status [id]`, `index [id]`, `search query --project --kind auto --path`, `selftest`. `status` prints realpath, db path/size, files from total, chunks, updated time, model, embed/rerank reachability (reuse source `status`). `selftest` asserts: `chunks_text` heads, code decl chunk, `fts_query_text("Где шрам у Бейна?") == '"бейн"* OR "шрам"*'`, `stem("ножницами")=="ножниц"`, then `print("ok")`. `main` returns 0/1, catching `EmbedDown`. Bash wrapper (copy of textsearch pattern) runs `uv run -q --project "$(dirname "$(readlink -f "$0")")" python "$(dirname "$(readlink -f "$0")")/project_search.py" "$@"`. `project-search.cmd`: `@echo off` + `uv run -q --project "%~dp0." python "%~dp0project_search.py" %*`.
+`argparse` with `add --id --root --kind` (`action="append"`, default `["code"]`, repeatable), `status [id]`, `index [id]`, `search query --project --kind auto --path`, `selftest`. `status` prints realpath, db path/size, files from total, chunks, updated time, model, embed/rerank reachability (reuse source `status`). `selftest` asserts: `chunks_text` heads, code decl chunk, `fts_query_text("Где шрам у Бейна?") == '"бейн"* OR "шрам"*'`, `stem("ножницами")=="ножниц"`, then `print("ok")`. `main` returns 0/1, catching `EmbedDown`. Bash wrapper (copy of textsearch pattern) runs `uv run -q --project "$(dirname "$(readlink -f "$0")")" python "$(dirname "$(readlink -f "$0")")/project_search.py" "$@"`. `project-search.cmd`: `@echo off` + `uv run -q --project "%~dp0." python "%~dp0project_search.py" %*`. `chmod +x project-search`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
