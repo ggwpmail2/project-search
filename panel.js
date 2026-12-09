@@ -14,7 +14,20 @@ function projectRowCells(p) {
   ];
 }
 
-if (typeof module !== "undefined") module.exports = { projectRowCells };
+// buildProjectRow — вне браузерного блока и только по document.createElement на момент
+// вызова: так тест на node со стабом document проверяет, что строка реально собирается.
+function buildProjectRow(p) {
+  const tr = document.createElement("tr");
+  for (const c of projectRowCells(p)) {
+    const td = document.createElement("td");
+    td.textContent = c;
+    tr.appendChild(td);
+  }
+  return tr;
+}
+
+if (typeof module !== "undefined")
+  module.exports = { projectRowCells, buildProjectRow };
 
 if (typeof document !== "undefined") {
   const $ = (id) => document.getElementById(id);
@@ -27,12 +40,6 @@ if (typeof document !== "undefined") {
     const data = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
     return data;
-  }
-
-  function buildProjectRow(p) {
-    const tr = document.createElement("tr");
-    for (const c of projectRowCells(p)) tr.append(el("td", c));
-    return tr;
   }
 
   function fillProjectSelect(projects) {

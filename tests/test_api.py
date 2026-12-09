@@ -95,21 +95,28 @@ def test_panel_served(project):
         srv.server_close()
 
 
-def test_panel_row_cells():
-    # рендер строки таблицы проектов проверяется без браузера: node требует panel.js
+def test_panel_project_row():
+    # рендер строки таблицы проектов проверяется без браузера: node требует panel.js,
+    # buildProjectRow вызывается на минимальном стабе document
     node = shutil.which("node")
     if node is None:
         pytest.skip("node не установлен")
     panel = str(Path(__file__).resolve().parents[1] / "panel.js")
     code = (
-        f"const {{projectRowCells}} = require({json.dumps(panel)});"
-        "console.log(JSON.stringify(projectRowCells("
-        "{id:'p',root:'/srv/proj',files:{total:5,indexed:3},"
-        "chunks:{text:12,code:2},size_mb:1.5,updated:null,error:null})));"
+        f"const m = require({json.dumps(panel)});"
+        "const mk = (tag) => ({ tag, children: [], textContent: '',"
+        " className: '', title: '', appendChild(c) { this.children.push(c); } });"
+        "globalThis.document = { createElement: mk };"
+        "const p = {id:'p',root:'/srv/proj',files:{total:5,indexed:3},"
+        "chunks:{text:12,code:2},size_mb:1.5,updated:null,error:null};"
+        "const row = m.buildProjectRow(p);"
+        "console.log(JSON.stringify({cells: m.projectRowCells(p),"
+        " tag: row.tag, rendered: row.children.map((td) => td.textContent)}));"
     )
     out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == [
+    got = json.loads(out.stdout)
+    expected = [
         "p",
         "/srv/proj",
         "5 / 3",
@@ -118,6 +125,10 @@ def test_panel_row_cells():
         "—",
         "",
     ]
+    assert got["cells"] == expected
+    assert got["tag"] == "tr"  # вернул именно <tr>, а не undefined
+    assert got["rendered"] == expected  # children — заполненные ячейки
+    assert "p" in got["rendered"] and "/srv/proj" in got["rendered"]
 
 
 def test_http_bad_requests(project):
