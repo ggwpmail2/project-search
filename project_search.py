@@ -476,8 +476,23 @@ def db_path(cfg: dict) -> Path:
     return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
 
 
-def db_for(cfg: dict) -> sqlite3.Connection:
-    db = sqlite3.connect(db_path(cfg), timeout=60, check_same_thread=False)
+def db_for(cfg: dict, readonly: bool = False) -> sqlite3.Connection | None:
+    """readonly=True — sqlite URI mode=ro: не создаёт и не меняет индекс; нет файла — None.
+    shortcut: без immutable=1 ro-открытие WAL оставляет рядом -wal/-shm, но immutable
+    игнорирует непроигранный wal и не видит параллельного писателя; при живом wal
+    открываем обычный ro, а при гонке с CLI-индексацией возможна битая страница —
+    API отвечает error, а не падает."""
+    path = db_path(cfg)
+    if readonly:
+        if not path.exists():
+            return None
+        uri = path.as_uri() + "?mode=ro"
+        if not any(
+            path.with_name(path.name + s).exists() for s in ("-wal", "-shm")
+        ):  # чистый WAL: immutable=1, иначе ro-открытие оставит свои -wal/-shm
+            uri += "&immutable=1"
+        return sqlite3.connect(uri, uri=True, timeout=60, check_same_thread=False)
+    db = sqlite3.connect(path, timeout=60, check_same_thread=False)
     try:
         db.execute("pragma journal_mode=wal")
         db.executescript(
@@ -667,9 +682,9 @@ def rerank(query: str, docs: list[str]):
 class Index:
     """Поиск по одному проекту: своё соединение, кэш матрицы, фоновый refresh."""
 
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, readonly: bool = False):
         self.cfg = cfg
-        self.db = db_for(cfg)
+        self.db = db_for(cfg, readonly=readonly)
         self.progress = {"done": 0, "total": 0}
         self.error = None
         self.lock = threading.Lock()
@@ -745,8 +760,13 @@ class Index:
                     fused[i] = fused.get(i, 0) + FTS_WEIGHT / (RRF_K + rank)
         return fused
 
-    def search(self, query, k=8, kind="auto", path=""):
-        self.refresh()
+    def search(self, query, k=8, kind="auto", path="", refresh=True):
+        if (
+            self.db is None
+        ):  # индекс ещё не создан (режим readonly) — пустой ответ без записи
+            return ["Индекс ещё не создан: project-search index."], []
+        if refresh:  # False у JSON API: GET не должен ничего обновлять и писать
+            self.refresh()
         rows, mat = self.matrix()
         notes = []
         if self.progress["total"]:
@@ -803,36 +823,41 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
 
 # --- статистика и JSON API для панели (только loopback, только чтение) ---
 
-# id -> Index последнего поиска: фоновый поток refresh() обновляет progress/error
-# живого dict, stats читает их best-effort (0/0/None, пока поисков не было)
-_LAST_INDEX: dict[str, Index] = {}
+# project id -> Index последних запросов: stats ищет среди них живые фоновые refresh.
+# Учёт по id, а не «последний Index»: второй запрос не затирает активный refresh первого.
+_REFRESHES: dict[str, list[Index]] = {}
 
 
 def stats(cfg: dict) -> dict:
-    """Состояние проекта; сбой эмбеддингов/индекса — в error, без исключения."""
+    """Состояние проекта только для чтения: индекс не создаёт и не меняет;
+    сбои обхода/эмбеддингов/БД — в error, исключений не бросает никогда."""
     s = {
         "id": cfg.get("id", ""),
         "root": cfg.get("root", ""),
         "db": None,
         "size_mb": 0,
-        "files": {"total": len(list_files(cfg)), "indexed": 0},
+        "files": {"total": 0, "indexed": 0},
         "chunks": {},
         "updated": None,
         "stale": {"changed": 0, "gone": 0},
         "indexing": {"done": 0, "total": 0},
         "error": None,
     }
-    idx = _LAST_INDEX.get(s["id"])
-    if idx is not None:
-        s["indexing"] = {
-            "done": idx.progress["done"],
-            "total": idx.progress["total"],
-        }
-        s["error"] = idx.error
+    live = [
+        ix for ix in _REFRESHES.get(s["id"], []) if ix.thread and ix.thread.is_alive()
+    ]
+    _REFRESHES[s["id"]] = live
+    if live:
+        ix = live[-1]
+        s["indexing"] = {"done": ix.progress["done"], "total": ix.progress["total"]}
+        s["error"] = ix.error
     try:
+        s["files"]["total"] = len(list_files(cfg))
+        db = db_for(cfg, readonly=True)
+        if db is None:
+            return s  # индекса ещё нет — нули и db=None, файл не создаём
         p = db_path(cfg)
         s["db"] = str(p)
-        db = db_for(cfg)
         try:
             s["files"]["indexed"] = db.execute("select count(*) from files").fetchone()[
                 0
@@ -848,7 +873,7 @@ def stats(cfg: dict) -> dict:
         finally:
             db.close()
         s["size_mb"] = round(os.path.getsize(p) / 2**20, 2)
-    except (OSError, ValueError, EmbedDown, sqlite3.Error) as e:
+    except Exception as e:  # best-effort: один битый проект не роняет /api/projects
         s["error"] = str(e)
     return s
 
@@ -883,13 +908,19 @@ class _ApiHandler(BaseHTTPRequestHandler):
     def log_message(self, *a) -> None:  # тишина в консоли serve
         pass
 
-    def _json(self, obj, code: int = 200) -> None:
-        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    def _send(self, code: int, ctype: str, body: bytes) -> None:
         self.send_response(code)
-        self.send_header("content-type", "application/json; charset=utf-8")
+        self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _json(self, obj, code: int = 200) -> None:
+        self._send(
+            code,
+            "application/json; charset=utf-8",
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+        )
 
     def _cfg(self, qs: dict) -> dict:
         return resolve_project(qs.get("project", [""])[0] or None)
@@ -898,13 +929,20 @@ class _ApiHandler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(u.query)
         try:
-            if u.path == "/api/projects":
+            if u.path == "/":  # заглушка до panel.html с Этапа 7
+                self._send(
+                    200,
+                    "text/html; charset=utf-8",
+                    "<!doctype html><meta charset=utf-8><title>project-search</title>"
+                    "<p>JSON API: /api/projects, /api/search, /api/graph".encode(),
+                )
+            elif u.path == "/api/projects":
                 self._json({"projects": all_stats()})
             elif u.path == "/api/search":
                 self._search(qs)
             elif u.path == "/api/graph":
                 self._json(graph(self._cfg(qs)))
-            else:  # панель на "/" добавит Этап 7
+            else:
                 self._json({"error": f"нет пути: {u.path}"}, 404)
         except SystemExit as e:  # unknown project / не резолвится из cwd
             self._json({"error": str(e)}, 400)
@@ -916,15 +954,18 @@ class _ApiHandler(BaseHTTPRequestHandler):
             self._json({"error": "нужен параметр q"}, 400)
             return
         cfg = self._cfg(qs)
-        idx = _LAST_INDEX[cfg["id"]] = Index(
-            cfg
-        )  # свежий индекс на запрос, состояние видно stats
+        idx = Index(cfg, readonly=True)  # API только читает: файл индекса не трогаем
         try:
             notes, hits = idx.search(
-                q, kind=qs.get("kind", [""])[0] or "auto", path=qs.get("path", [""])[0]
+                q,
+                kind=qs.get("kind", [""])[0] or "auto",
+                path=qs.get("path", [""])[0],
+                refresh=False,  # GET не запускает индексацию и не пишет в БД
             )
         finally:
-            idx.db.close()
+            if idx.db is not None:
+                idx.db.close()
+        _REFRESHES.setdefault(cfg["id"], []).append(idx)
         self._json(hits_json(notes, hits))
 
 

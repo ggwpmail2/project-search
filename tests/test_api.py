@@ -3,6 +3,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -24,7 +25,7 @@ def test_stats(project):
 
 
 def test_stats_shape_without_index(project):
-    # best-effort: пустой индекс не падает, известные поля на месте
+    # best-effort: несозданный индекс не создаётся и не падает, известные поля на месте
     s = ps.stats(project)
     assert set(s) == {
         "id",
@@ -41,6 +42,7 @@ def test_stats_shape_without_index(project):
     assert s["files"] == {"total": 1, "indexed": 0}
     assert s["indexing"] == {"done": 0, "total": 0}
     assert s["updated"] is None and s["error"] is None
+    assert s["db"] is None and not ps.db_path(project).exists()
 
 
 def test_hits_json_shape():
@@ -69,6 +71,8 @@ def test_http_endpoints(project):
             urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?project=p")
         )
         assert set(g) == {"nodes", "edges"}
+        r = urllib.request.urlopen(f"http://127.0.0.1:{port}/")
+        assert r.status == 200 and "text/html" in r.headers["content-type"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -90,3 +94,61 @@ def test_http_bad_requests(project):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_api_is_readonly(project):
+    # GET-ы не создают и не изменяют индекс: ни БД, ни wal/shm, ни реестр
+    ps.save_registry({"p": project})
+    ps.update(project)
+    (Path(project["root"]) / "a.md").write_text(
+        "# Раздел\n" + "новое " * 300, encoding="utf-8"
+    )  # непросроченный источник: write-путь его бы переиндексировал
+
+    def snap():
+        return {
+            f.name: (f.stat().st_mtime_ns, f.stat().st_size)
+            for f in ps.cache_dir().iterdir()
+        }
+
+    before = snap()
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        for path in (
+            "/api/projects",
+            f"/api/search?q={urllib.parse.quote('новое')}&project=p",
+            "/api/graph?project=p",
+        ):
+            json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}"))
+        ps.stats(project)
+        ps.all_stats()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert snap() == before
+
+
+def test_stats_tracks_each_active_refresh(project):
+    # второй запрос не должен затирать активный refresh первого: учёт по id проекта
+    ps.update(project)
+    busy = ps.Index(project)
+    ev = threading.Event()
+    busy.thread = threading.Thread(target=ev.wait, daemon=True)
+    busy.thread.start()
+    busy.progress.update(done=1, total=9)
+    busy.error = "фоновая ошибка"
+    later = ps.Index(project)  # свежий Index без фонового потока — не «глушит» busy
+    ps._REFRESHES[project["id"]] = [busy, later]
+    try:
+        s = ps.stats(project)
+        assert (
+            s["indexing"] == {"done": 1, "total": 9} and s["error"] == "фоновая ошибка"
+        )
+    finally:
+        ev.set()
+        busy.thread.join()
+    assert ps.stats(project)["indexing"] == {
+        "done": 0,
+        "total": 0,
+    }  # мёртвые записи чистятся
