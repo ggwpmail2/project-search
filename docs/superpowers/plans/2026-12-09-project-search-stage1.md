@@ -26,6 +26,8 @@
 - Русский текст, попавший в `code`, и код, попавший в `text`, — вид задаётся конфигом, а не эвристикой; тест на маршрутизацию по первому совпадению.
 - `auto` с разнородными видами: один промпт запроса и один реранк на всё, без двойного счёта позиции.
 - `resolve_project` без `--project`: cwd-префикс; при ноле/неоднозначности — понятная ошибка со списком.
+- API и панель только на loopback и только read-only; `/api/graph` возвращает зафиксированную пустую форму, а не 404.
+- Ответы API в UTF-8 (`ensure_ascii=False`); не-ASCII запросы в `q` не ломают поиск.
 
 ---
 
@@ -412,7 +414,135 @@ git commit -m "feat: CLI add/status/index/search и обёртки Linux/Windows
 
 ---
 
-### Task 6: Приёмка на реальных корпусах
+### Task 6: Статистика и JSON API
+
+**Files:**
+
+- Modify: `project_search.py`
+- Create: `tests/test_api.py`
+
+**Interfaces:**
+
+- Consumes: `db_for`, `list_files`, `update`, `Index.search`, `fmt`
+- Produces:
+  - `stats(cfg: dict) -> dict` — `{id, root, db, size_mb, files: {total, indexed}, chunks: {kind: n}, updated, stale: {changed, gone}, indexing: {done,total}, error}`
+  - `all_stats() -> list[dict]`
+  - `hits_json(notes: list[str], hits: list[tuple]) -> dict` — `{notes, hits: [{score,kind,path,l1,l2,head,snippet}]}`
+  - `graph(cfg: dict) -> dict` — `{"nodes": [], "edges": []}` (форма под Этап 4)
+  - `make_server(port: int = 8765) -> ThreadingHTTPServer`
+  - adds `serve [--port]` to `main`
+
+- [ ] **Step 1: Write the failing tests**
+
+```python
+# tests/test_api.py
+import json, threading, urllib.request
+import project_search as ps
+
+def test_stats(project):
+    ps.save_registry({"p": project})
+    ps.update(project)
+    s = ps.stats(project)
+    assert s["id"] == "p" and s["chunks"]["text"] >= 1 and s["files"]["indexed"] == 1
+    assert ps.all_stats()[0]["id"] == "p"
+
+def test_hits_json_shape():
+    out = ps.hits_json(["n"], [(0.5, "text", "a.md", 1, 3, "Раздел", "body" * 100)])
+    assert out["notes"] == ["n"]
+    assert out["hits"][0]["kind"] == "text" and out["hits"][0]["path"] == "a.md"
+    assert len(out["hits"][0]["snippet"]) <= ps.SNIPPET
+
+def test_http_endpoints(project):
+    ps.save_registry({"p": project})
+    ps.update(project)
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        data = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/projects"))
+        assert any(p["id"] == "p" for p in data["projects"])
+        res = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/search?q=текст&project=p"))
+        assert res["hits"] and res["hits"][0]["path"] == "a.md"
+        g = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?project=p"))
+        assert set(g) == {"nodes", "edges"}
+    finally:
+        srv.shutdown()
+```
+
+- [ ] **Step 2: Run tests to verify they fail**
+
+Run: `uv run pytest tests/test_api.py -q`
+Expected: FAIL (`AttributeError: stats`)
+
+- [ ] **Step 3: Implement stats/API**
+
+`stats` uses `db_for(cfg)` counts grouped by `kind`, `list_files(cfg)` for total, `os.path.getsize(db_path)`, `meta.updated`, stale via changed files (recount, no embed), progress/error read best-effort. `all_stats` iterates `load_registry()`. `hits_json` slices `body[:SNIPPET]`. `graph` returns empty shape. `make_server` builds `ThreadingHTTPServer(("127.0.0.1", port), Handler)`; `Handler.do_GET` routes `/api/projects`, `/api/search` (parse `urllib.parse.urlparse`/`parse_qs`), `/api/graph`, `/`; JSON via `json.dumps(ensure_ascii=False)` with `content-type: application/json; charset=utf-8`. Search uses `Index(cfg).search(q, kind=kind, path=path)`. `main` dispatches `serve` to `make_server(args.port).serve_forever()`.
+
+- [ ] **Step 4: Run tests to verify they pass**
+
+Run: `uv run pytest tests/test_api.py -q`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add project_search.py tests/test_api.py
+git commit -m "feat: статистика и локальный JSON API"
+```
+
+---
+
+### Task 7: Панель
+
+**Files:**
+
+- Create: `panel.html`
+- Modify: `project_search.py` (route `/` serves the file next to the module)
+- Modify: `tests/test_api.py`
+
+**Interfaces:**
+
+- Consumes: `/api/projects`, `/api/search`, `/api/graph`
+
+- [ ] **Step 1: Write the failing test**
+
+```python
+# tests/test_api.py (добавить)
+def test_panel_served(project):
+    srv = ps.make_server(0)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        html = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
+        assert "Проекты" in html and "Поиск" in html and "Графы" in html
+    finally:
+        srv.shutdown()
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `uv run pytest tests/test_api.py::test_panel_served -q`
+Expected: FAIL (нет `panel.html` / 404)
+
+- [ ] **Step 3: Create `panel.html` and serve it**
+
+Ванильный HTML+JS: вкладки «Проекты», «Поиск», «Графы». «Проекты» — таблица из `/api/projects` (id, root, файлы, куски по видам, размер, updated, ошибка). «Поиск» — поле, селекторы project/kind, список результатов (path:lines, вид, отрывок, score). «Графы» — контейнер с текстом-заглушкой «Этап 4» и вызовом `/api/graph`. `do_GET` для `/` читает `Path(__file__).with_name("panel.html")`, отдаёт `text/html; charset=utf-8`.
+
+- [ ] **Step 4: Run test to verify it passes**
+
+Run: `uv run pytest tests/test_api.py -q`
+Expected: PASS
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add panel.html project_search.py tests/test_api.py
+git commit -m "feat: минимальная панель статистики и поиска"
+```
+
+---
+
+### Task 8: Приёмка на реальных корпусах
 
 **Files:**
 
@@ -469,7 +599,12 @@ Expected: отрывки с путём заголовков.
 
 Expected: в выдаче присутствуют оба вида (`[code]` и `[wiki]`), один общий ранк.
 
-- [ ] **Step 6: Commit README**
+- [ ] **Step 6: Панель**
+
+Run: `./project-search serve --port 8765` и открыть `http://127.0.0.1:8765/`.
+Expected: «Проекты» показывает `kniga`, `plitka`, `plitka-wiki`, `mixed` с файлами/кусками по видам; «Поиск» находит; «Графы» — заглушка Этапа 4.
+
+- [ ] **Step 7: Commit README**
 
 ```bash
 git add README.md
