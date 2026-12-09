@@ -14,7 +14,9 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
@@ -799,6 +801,137 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
     return "\n\n".join(notes + out) or "Ничего не найдено."
 
 
+# --- статистика и JSON API для панели (только loopback, только чтение) ---
+
+# id -> Index последнего поиска: фоновый поток refresh() обновляет progress/error
+# живого dict, stats читает их best-effort (0/0/None, пока поисков не было)
+_LAST_INDEX: dict[str, Index] = {}
+
+
+def stats(cfg: dict) -> dict:
+    """Состояние проекта; сбой эмбеддингов/индекса — в error, без исключения."""
+    s = {
+        "id": cfg.get("id", ""),
+        "root": cfg.get("root", ""),
+        "db": None,
+        "size_mb": 0,
+        "files": {"total": len(list_files(cfg)), "indexed": 0},
+        "chunks": {},
+        "updated": None,
+        "stale": {"changed": 0, "gone": 0},
+        "indexing": {"done": 0, "total": 0},
+        "error": None,
+    }
+    idx = _LAST_INDEX.get(s["id"])
+    if idx is not None:
+        s["indexing"] = {
+            "done": idx.progress["done"],
+            "total": idx.progress["total"],
+        }
+        s["error"] = idx.error
+    try:
+        p = db_path(cfg)
+        s["db"] = str(p)
+        db = db_for(cfg)
+        try:
+            s["files"]["indexed"] = db.execute("select count(*) from files").fetchone()[
+                0
+            ]
+            s["chunks"] = dict(
+                db.execute("select kind, count(*) from chunks group by kind")
+            )
+            upd = db.execute("select v from meta where k='updated'").fetchone()
+            if upd:
+                s["updated"] = float(upd[0])
+            changed, gone, _ = changes(cfg, db)
+            s["stale"] = {"changed": len(changed), "gone": len(gone)}
+        finally:
+            db.close()
+        s["size_mb"] = round(os.path.getsize(p) / 2**20, 2)
+    except (OSError, ValueError, EmbedDown, sqlite3.Error) as e:
+        s["error"] = str(e)
+    return s
+
+
+def all_stats() -> list[dict]:
+    return [stats(cfg) for cfg in load_registry().values()]
+
+
+def hits_json(notes: list[str], hits: list[tuple]) -> dict:
+    return {
+        "notes": notes,
+        "hits": [
+            {
+                "score": score,
+                "kind": kind,
+                "path": path,
+                "l1": l1,
+                "l2": l2,
+                "head": head,
+                "snippet": body[:SNIPPET],
+            }
+            for score, kind, path, l1, l2, head, body in hits
+        ],
+    }
+
+
+def graph(cfg: dict) -> dict:
+    return {"nodes": [], "edges": []}  # форма под граф связей с Этапа 4
+
+
+class _ApiHandler(BaseHTTPRequestHandler):
+    def log_message(self, *a) -> None:  # тишина в консоли serve
+        pass
+
+    def _json(self, obj, code: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("content-type", "application/json; charset=utf-8")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _cfg(self, qs: dict) -> dict:
+        return resolve_project(qs.get("project", [""])[0] or None)
+
+    def do_GET(self) -> None:
+        u = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(u.query)
+        try:
+            if u.path == "/api/projects":
+                self._json({"projects": all_stats()})
+            elif u.path == "/api/search":
+                self._search(qs)
+            elif u.path == "/api/graph":
+                self._json(graph(self._cfg(qs)))
+            else:  # панель на "/" добавит Этап 7
+                self._json({"error": f"нет пути: {u.path}"}, 404)
+        except SystemExit as e:  # unknown project / не резолвится из cwd
+            self._json({"error": str(e)}, 400)
+        except Exception as e:  # EmbedDown, битый БД-файл — ответ, а не обрыв
+            self._json({"error": str(e)}, 500)
+
+    def _search(self, qs: dict) -> None:
+        if not (q := qs.get("q", [""])[0]):
+            self._json({"error": "нужен параметр q"}, 400)
+            return
+        cfg = self._cfg(qs)
+        idx = _LAST_INDEX[cfg["id"]] = Index(
+            cfg
+        )  # свежий индекс на запрос, состояние видно stats
+        try:
+            notes, hits = idx.search(
+                q, kind=qs.get("kind", [""])[0] or "auto", path=qs.get("path", [""])[0]
+            )
+        finally:
+            idx.db.close()
+        self._json(hits_json(notes, hits))
+
+
+def make_server(port: int = 8765) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer(("127.0.0.1", port), _ApiHandler)
+
+
 # --- CLI (адаптировано из textsearch/codesearch) ---
 
 
@@ -920,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument(
         "--path", default="", help="только файлы, чей путь содержит подстроку"
     )
+    s = sub.add_parser("serve", help="локальный JSON API (127.0.0.1)")
+    s.add_argument("--port", type=int, default=8765)
     sub.add_parser("selftest", help="самопроверка движка")
     args = p.parse_args(argv)
     try:
@@ -936,6 +1071,12 @@ def main(argv: list[str] | None = None) -> int:
             cfg = resolve_project(args.project)
             update(cfg, log=_log_progress)
             print(fmt(*Index(cfg).search(args.query, kind=args.kind, path=args.path)))
+        elif args.cmd == "serve":
+            print(f"project-search API: http://127.0.0.1:{args.port}")
+            try:
+                make_server(args.port).serve_forever()
+            except KeyboardInterrupt:
+                pass
         else:
             selftest()
     except EmbedDown as e:
