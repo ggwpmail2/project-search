@@ -278,7 +278,7 @@ Expected: FAIL (`AttributeError: update`)
 
 - [ ] **Step 3: Implement index**
 
-`embed`/`model_id` copied from sources with `PROJECT_SEARCH_EMBED_URL` and `EMBED_DOWN` message naming `PROJECT_SEARCH_EMBED_URL`. `db_path` = `cache_dir()/f"{sha1(realpath(root)+model)[:12]}.db"`; `db_for` creates schema with `SCHEMA = 1`; on mismatch wipe tables. `fts_code` tokenize `porter unicode61`; `fts_text` tokenize `unicode61 remove_diacritics 2`. Chunk text stored as: code `path\nbody\nsplit_camel(...)`; text/wiki `path\nhead\nbody`. `update`: `list_files` → changed/gone by mtime; per gone drop; per changed read file, `chunks_for(kind)`, batch `BATCH=16` through `embed(embed_prefix(kind)+f"title: {path or head} | text: {body}")`, insert chunks + matching FTS row; store mtime; commit per file. `embed_prefix`: code `"task: code retrieval | "`, text/wiki `"task: search result | "`.
+`embed`/`model_id` copied from sources with `PROJECT_SEARCH_EMBED_URL` and `EMBED_DOWN` message naming `PROJECT_SEARCH_EMBED_URL`. `db_path` = `cache_dir()/f"{sha1(realpath(root) + "\0" + model)[:12]}.db"`; `db_for` creates schema with `SCHEMA = 1`; on mismatch wipe tables. `fts_code` tokenize `porter unicode61`; `fts_text` tokenize `unicode61 remove_diacritics 2`. Chunk text stored as: code `path\nbody\nsplit_camel(...)`; text/wiki `path\nhead\nbody`. `update`: `list_files` → changed/gone by mtime; per gone drop; per changed read file, `chunks_for(kind)`, batch `BATCH=16` through `embed(embed_prefix(kind)+f"title: {head or path} | text: {body}")`, insert chunks + matching FTS row; store mtime; commit per file. `embed_prefix`: code `"task: code retrieval | "`, text/wiki `"task: search result | "`.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
