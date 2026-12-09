@@ -11,6 +11,7 @@ import math
 import os
 import queue
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -76,18 +77,19 @@ class _EmbedHandler(BaseHTTPRequestHandler):
 
 def _stop_embed(srv, thread):
     """shutdown() ждёт цикл serve_forever и висит вечно, если поток не стартовал."""
-    if thread.ident is not None:  # start() прошёл
+    if thread is not None and thread.ident is not None:  # start() прошёл
         srv.shutdown()
         thread.join(TIMEOUT)  # serve_forever застревает не у нас: сокет закроем и так
-    srv.server_close()  # освободить слушающий сокет
+    srv.server_close()  # освободить слушающий сокет — при любом исходе setup
 
 
 @pytest.fixture
 def child_env(tmp_path, monkeypatch):
     """Фейковые эмбеддинги + зарегистрированный и проиндексированный проект; env для подпроцесса."""
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
-    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread = None  # падает и создание потока, и его start(): сокет закрывает finally
     try:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         # EMBED_URL читается при импорте: правим модуль для своего процесса и env — для ребёнка
         url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
@@ -173,16 +175,19 @@ class RpcClient:
         )
 
     def _line(self, deadline, what):
-        """Один абсолютный дедлайн на запрос: болтливый сервер его не продлевает."""
+        """Один абсолютный дедлайн: болтливый сервер его не продлевает, item после — не ответ."""
         left = deadline - time.monotonic()
         if (
             left <= 0
         ):  # очередь может быть полна и после дедлайна — читаем до, а не после
             self._too_late(what)
         try:
-            return self.lines.get(timeout=left)
+            line = self.lines.get(timeout=left)
         except queue.Empty:
             self._too_late(what)
+        if time.monotonic() > deadline:  # проснулись поздно, за дедлайном: не принимаем
+            self._too_late(what)
+        return line
 
     def call(self, msg_id, method, params=None):
         msg = {"jsonrpc": "2.0", "id": msg_id, "method": method}
@@ -279,3 +284,30 @@ def test_stdio_initialize_list_call(child_env):
     finally:
         _stop(proc)
     client.drain()
+
+
+def test_stop_embed_closes_socket_if_thread_never_ran():
+    """bind есть, а поток не создан или не стартовал — finally всё равно закрывает слушателя."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _EmbedHandler)
+    port = srv.server_address[1]
+    _stop_embed(srv, None)  # упало само создание threading.Thread(...)
+    _stop_embed(
+        srv, threading.Thread(target=srv.serve_forever)
+    )  # создан, но не запущен
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", port), timeout=5)
+
+
+def test_line_drops_item_returned_after_deadline():
+    """Поток вернул item уже за дедлайном (позднее пробуждение) — запрос считается просроченным."""
+    client = RpcClient.__new__(RpcClient)
+    client.lines = queue.Queue()
+    client.err = []
+
+    def late_get(timeout):  # get() отдал готовое, но проснулся после deadline
+        time.sleep(0.05)
+        return '{"jsonrpc":"2.0","id":1,"result":{}}'
+
+    client.lines.get = late_get
+    with pytest.raises(pytest.fail.Exception):
+        client._line(time.monotonic() + 0.01, "initialize")
