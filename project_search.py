@@ -287,20 +287,20 @@ def list_files(cfg: dict) -> list[tuple[str, str]]:
         for kind, sec in sections:
             if not f.endswith(tuple(sec["exts"])) or sec["rx"].search(f):
                 continue
+            if not any(
+                s == "." or f.startswith(s.rstrip("/") + "/") for s in sec["paths"]
+            ):
+                continue  # вне путей вида — игнор ДО stat, чтобы недоступный путь вне scope не падал
             if size is None:
                 try:
                     st = os.stat(p)
-                except FileNotFoundError:  # исчез между обходом и stat — пропуск
-                    break
+                except (FileNotFoundError, NotADirectoryError):
+                    break  # исчез или каталог стал файлом между обходом и stat — пропуск
                 # PermissionError/прочий OSError уходит наверх и обрывает scan ДО удалений
                 if not stat.S_ISREG(st.st_mode):
                     break
                 size = st.st_size
             if size > sec["max_file"]:
-                continue
-            if not any(
-                s == "." or f.startswith(s.rstrip("/") + "/") for s in sec["paths"]
-            ):
                 continue
             out.append((f, kind))
             break
@@ -764,7 +764,12 @@ def update(
             return len(changed), len(gone), n
         except BaseException as e:
             db.rollback()  # не дописывать половину файла при ошибке (embed/DB)
-            state.update(done=0, total=0, error=str(e))  # не «активен навсегда»
+            # str(KeyboardInterrupt) == '' — панель должна видеть «interrupted», а не пустоту
+            state.update(
+                done=0,
+                total=0,
+                error="interrupted" if isinstance(e, KeyboardInterrupt) else str(e),
+            )  # не «активен навсегда»
             pub()
             raise
         finally:
@@ -1346,6 +1351,9 @@ def main(argv: list[str] | None = None) -> int:
         print(file=sys.stderr, flush=True)  # завершить строку прогресса перед ошибкой
         print(str(e), file=sys.stderr)
         return 1
+    except BaseException:
+        print(file=sys.stderr, flush=True)  # завершить строку прогресса перед traceback
+        raise
     return 0
 
 

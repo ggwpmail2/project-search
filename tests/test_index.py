@@ -307,6 +307,7 @@ def test_embed_infinite_norm_emits_no_warning(monkeypatch):
             ps.embed(["a"])
 
 
+@pytest.mark.skipif(os.name == "nt", reason="жёстко задан POSIX-корень «/»")
 def test_escapes_bare_root_and_trailing_sep(tmp_path):
     # root «/» или с хвостовым разделителем: раньше root+os.sep давал «//» и отсекал всё
     assert ps._escapes("/", "/etc/hosts") is False
@@ -317,8 +318,8 @@ def test_escapes_bare_root_and_trailing_sep(tmp_path):
 
 
 @pytest.mark.skipif(
-    hasattr(os, "geteuid") and os.geteuid() == 0,
-    reason="root игнорирует права доступа",
+    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="на Windows chmod(0) не запрещает обход; root игнорирует права доступа",
 )
 def test_unreadable_tracked_file_aborts_preserves_index(
     tmp_path, monkeypatch, fake_model
