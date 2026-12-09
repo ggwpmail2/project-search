@@ -400,6 +400,59 @@ def resolve_project(
     return matches[0]
 
 
+def set_project_models(
+    pid, embed: str | None = None, rerank: str | None = None
+) -> dict:
+    """Назначение профилей проекту: валидация через provider_for, затем атомарное
+    сохранение реестра. rerank «»/'0' — выкл; embed «» — дефолт вида; None — не трогать.
+    Ошибка валидации — SystemExit (как add_provider), реестр при этом не меняется."""
+    cfg = resolve_project(pid)
+    models = dict(cfg.get("models") or {})
+    try:
+        for kind, val in (("embed", embed), ("rerank", rerank)):
+            if val is None:
+                continue
+            models[kind] = val
+            provider_for(
+                {**cfg, "models": models}, kind
+            )  # id/тип/битость → RuntimeError
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from e
+    with _registry_lock():
+        reg = load_registry()
+        reg[cfg["id"]] = {**cfg, "models": models}
+        save_registry(reg)
+        return reg[cfg["id"]]
+
+
+def reindex_project(
+    pid, embed: str, progress: dict | None = None, log=lambda *a: None
+) -> dict:
+    """Индекс для профиля embed строится на копии cfg; models.embed в реестр
+    пишется только после успешной сборки. При ошибке проект остаётся на старом
+    профиле, старый файл индекса не удаляется. EmbedDown проходит наружу (main → rc 1);
+    прочие RuntimeError — SystemExit без traceback. progress при успехе обогащается
+    итогами changed/gone/chunks — их печатает CLI."""
+    cfg = resolve_project(pid)
+    try:
+        changed, gone, chunks = update(
+            {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}, progress, log
+        )
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from e
+    with _registry_lock():
+        reg = load_registry()
+        reg[cfg["id"]]["models"] = {
+            **reg[cfg["id"]].get("models", {}),
+            "embed": embed,
+        }
+        save_registry(reg)
+        cfg = reg[cfg["id"]]
+    if progress is not None:
+        progress.update(changed=changed, gone=gone, chunks=chunks)
+    return cfg
+
+
 def _git_candidates(root: str) -> list[str] | None:
     """Файлы из git или None (нет git, ошибка git, work-tree корень != корень проекта)."""
     try:
@@ -1580,6 +1633,55 @@ def _log_progress(msg: str) -> None:
     print(msg, end="\r", file=sys.stderr, flush=True)
 
 
+def _cmd_providers(args) -> int:
+    """Диспетчер providers: list/add/remove печатают результат; test гоняет
+    model_id (embed) или пинг реранкера, url «0»/«» = отключён (не ошибка).
+    rc 1 — недоступен/нет ключа; EmbedDown уходит main (сообщение, rc 1)."""
+    if args.pfunc == "list":
+        for pid, p in sorted(load_providers().items()):
+            print(
+                f"{pid}  {p['type']}  {p['url']}  model={p['model'] or '—'}  "
+                f"key-env={p['api_key_env'] or '—'}  timeout={p['timeout']}"
+            )
+        return 0
+    if args.pfunc == "add":
+        p = add_provider(
+            args.id, args.type, args.url, args.model, args.key_env, args.timeout
+        )
+        print(f"профиль '{p['id']}' добавлен: {p['url']} ({p['type']})")
+        return 0
+    if args.pfunc == "remove":
+        remove_provider(args.id)
+        print(f"профиль '{args.id}' удалён")
+        return 0
+    prov = load_providers()
+    if args.id not in prov:
+        raise SystemExit(
+            f"Провайдер '{args.id}' не найден. Доступны: "
+            f"{', '.join(sorted(prov)) or '(нет)'}"
+        )
+    p = prov[args.id]
+    if p["type"] == "embed":
+        try:
+            mid = model_id(p)
+        except RuntimeError as e:  # нет env-ключа и т.п.: строка, не traceback
+            print(f"{args.id}: {e}", file=sys.stderr)
+            return 1
+        print(f"{args.id}: работает, модель {mid}")
+        return 0
+    if p["url"] in ("", "0"):
+        print(f"{args.id}: отключён")
+        return 0
+    if rerank("ping", ["ping"], p) is None:
+        print(
+            f"{args.id}: НЕ ОТВЕЧАЕТ, запусти сервер реранкера ({p['url']})",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"{args.id}: работает")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="project-search", description="поиск по проектам: код, тексты, wiki"
@@ -1612,6 +1714,31 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8765)
     sub.add_parser("selftest", help="самопроверка движка")
     sub.add_parser("mcp", help="запустить MCP-сервер (stdio)")
+    prov = sub.add_parser("providers", help="профили моделей")
+    psub = prov.add_subparsers(dest="pfunc", required=True)
+    psub.add_parser("list", help="список профилей")
+    pa = psub.add_parser("add", help="добавить профиль")
+    pa.add_argument("id")
+    pa.add_argument("--type", required=True, choices=("embed", "rerank"))
+    pa.add_argument("--url", required=True)
+    pa.add_argument("--model", default="")
+    pa.add_argument(
+        "--key-env", dest="key_env", default="", help="имя env-переменной с ключом"
+    )
+    pa.add_argument("--timeout", type=float, default=None)
+    pr = psub.add_parser("remove", help="удалить профиль")
+    pr.add_argument("id")
+    pt = psub.add_parser("test", help="проверить доступность профиля")
+    pt.add_argument("id")
+    mo = sub.add_parser("model", help="назначение профилей проекту")
+    mo.add_argument("project", nargs="?", help="по умолчанию — проект по текущей папке")
+    mo.add_argument("--embed", help="id профиля эмбеддингов")
+    mo.add_argument("--rerank", help="id профиля реранкера; «0» — выкл")
+    rx = sub.add_parser(
+        "reindex", help="собрать индекс для другого эмбед-профиля и переключиться"
+    )
+    rx.add_argument("project", nargs="?", help="по умолчанию — проект по текущей папке")
+    rx.add_argument("--embed", required=True, help="id профиля эмбеддингов")
     args = p.parse_args(argv)
     try:
         if args.cmd == "add":
@@ -1624,6 +1751,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"файлов изменено {changed}, удалено {gone}, кусков {chunks}")
         elif args.cmd == "status":
             status(resolve_project(args.id))
+        elif args.cmd == "providers":
+            return _cmd_providers(args)
+        elif args.cmd == "model":
+            cfg = (
+                resolve_project(args.project)
+                if args.embed is None and args.rerank is None
+                else set_project_models(
+                    args.project, embed=args.embed, rerank=args.rerank
+                )
+            )
+            m = cfg.get("models") or {}
+            r = m.get("rerank")
+            print(
+                f"проект {cfg['id']}: embed={m.get('embed') or 'по умолчанию'}  "
+                f"rerank={'отключён' if r in ('', '0') else (r or 'по умолчанию')}"
+            )
+        elif args.cmd == "reindex":
+            prog = {}
+            cfg = reindex_project(
+                args.project, args.embed, progress=prog, log=_log_progress
+            )
+            print(file=sys.stderr, flush=True)  # завершить строку прогресса
+            print(
+                f"файлов изменено {prog['changed']}, удалено {prog['gone']}, "
+                f"кусков {prog['chunks']}"
+            )
+            print(f"профиль эмбеддингов: {cfg['models']['embed']}")
         elif args.cmd == "search":
             cfg = resolve_project(args.project)
             update(cfg, log=_log_progress)

@@ -477,3 +477,75 @@ def test_model_cache_concurrent_pairs_stay_consistent(tmp_path, monkeypatch):
         t.join(15)
         assert not t.is_alive()  # зависший поток = барьер не собрался
     assert results == {"a": "for-v1", "b": "for-v2"}
+
+
+# --- назначение профилей и переиндексация со сменой ---
+
+
+def test_switch_after_success(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    old_db = ps.db_path(project)
+    prog = {}
+    out = ps.reindex_project("p", "e2", progress=prog)
+    assert out["models"]["embed"] == "e2"
+    assert ps.db_path(out) != old_db
+    assert old_db.exists()  # старый индекс не удаляется
+    assert ps.load_registry()["p"]["models"]["embed"] == "e2"
+    assert prog["changed"] == 1 and prog["chunks"] >= 1  # итоги для CLI-сводки
+
+
+def test_failed_reindex_keeps_profile(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.add_provider("bad", "embed", "http://127.0.0.1:1/v1/embeddings")
+    ps.set_project_models("p", embed="local-embed")
+    old_cfg = ps.load_registry()["p"]
+    ps.update(old_cfg)  # старый индекс собран
+    old_db = ps.db_path(old_cfg)
+
+    def _down(*a, **k):  # фейк-эмбед из фикстуры подменён: сборка падает по-настоящему
+        raise ps.EmbedDown(ps.EMBED_DOWN)
+
+    monkeypatch.setattr(ps, "embed", _down)
+    with pytest.raises(ps.EmbedDown):
+        ps.reindex_project("p", "bad")
+    assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
+    assert old_db.exists()  # старый индекс не тронут
+
+
+def test_rerank_switch_no_reindex(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    before = ps.stats(project)
+    ps.set_project_models("p", rerank="")
+    after = ps.stats(ps.load_registry()["p"])
+    assert after["files"] == before["files"] and after["chunks"] == before["chunks"]
+
+
+def test_set_project_models_validates_and_saves(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.add_provider("e2", "embed", "http://127.0.0.1:9/v1/embeddings", model="m")
+    with pytest.raises(SystemExit, match="nope"):
+        ps.set_project_models("p", embed="nope")  # неизвестный id
+    with pytest.raises(SystemExit, match="e2"):
+        ps.set_project_models("p", rerank="e2")  # embed-профиль не бывает реранкером
+    assert "models" not in ps.load_registry()["p"]  # невалидное назначение не сохранено
+    out = ps.set_project_models("p", embed="e2", rerank="")
+    assert out["models"] == {"embed": "e2", "rerank": ""}
+    assert ps.load_registry()["p"]["models"] == {"embed": "e2", "rerank": ""}
+    assert ps.provider_for(out, "rerank") is None  # "" — реранкер выключен
+    with pytest.raises(SystemExit):
+        ps.set_project_models("nope", embed="e2")  # неизвестный проект
+
+
+def test_reindex_unknown_profile_keeps_registry(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    with pytest.raises(SystemExit, match="nope"):
+        ps.reindex_project("p", "nope")
+    assert "models" not in ps.load_registry()["p"]
