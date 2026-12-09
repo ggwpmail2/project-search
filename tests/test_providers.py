@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import threading
 import urllib.error
 from pathlib import Path
@@ -495,7 +496,9 @@ def test_switch_after_success(tmp_path, monkeypatch, project):
     assert out["models"]["embed"] == "e2"
     assert ps.db_path(out) != old_db
     assert old_db.exists()  # старый индекс не удаляется
-    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
+    pointed = Path(out["db"])  # переключение — смена указателя, без rename
+    assert pointed.is_absolute() and pointed.exists() and pointed != old_db
+    assert ps.load_registry()["p"]["db"] == str(pointed)
     assert ps.load_registry()["p"]["models"]["embed"] == "e2"
     assert prog["changed"] == 1 and prog["chunks"] >= 1  # итоги для CLI-сводки
 
@@ -513,13 +516,14 @@ def test_failed_reindex_keeps_profile(tmp_path, monkeypatch, project):
         raise ps.EmbedDown(ps.EMBED_DOWN)
 
     monkeypatch.setattr(ps, "embed", _down)
+    dbs_before = sorted(p.name for p in (tmp_path / "home").glob("*.db"))
     with pytest.raises(ps.EmbedDown):
         ps.reindex_project("p", "bad")
-    assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
+    reg = ps.load_registry()["p"]
+    assert reg["models"]["embed"] == "local-embed" and "db" not in reg
     assert old_db.exists()  # старый индекс не тронут
-    # частичного target-индекса тоже нет: сборка шла в staging и удалена целиком
-    assert not ps.db_path({**project, "models": {"embed": "bad"}}).exists()
-    assert not list((tmp_path / "home").glob("*.building*"))
+    # построенный (неудачный) файл убран целиком: новых БД не появилось
+    assert sorted(p.name for p in (tmp_path / "home").glob("*.db")) == dbs_before
 
 
 def test_rerank_switch_no_reindex(tmp_path, monkeypatch, project):
@@ -565,34 +569,31 @@ def test_reindex_unknown_profile_keeps_registry(tmp_path, monkeypatch, project):
 # --- ревью Task 2: активный профиль, параллельность, идентичность, креды ---
 
 
-def test_reindex_active_profile_via_staging(tmp_path, monkeypatch, project):
-    # reindex в уже активный профиль обязан работать: сборка идёт в свой
-    # уникальный .building, затем атомарная подмена; чужой staging не трогается
+def test_reindex_into_active_profile(tmp_path, monkeypatch, project):
+    # явный reindex в активный профиль: свежий БД, указатель на неё, старый цел
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
-    final = ps.db_path(project)
-    foreign = Path(str(final) + ".other-process.building")  # параллельный вызов
-    foreign.write_bytes(b"foreign")
+    old_db = ps.db_path(project)
     Path(project["root"], "b.md").write_text("новый файл текста", encoding="utf-8")
     out = ps.reindex_project("p", "local-embed")
     assert out["models"]["embed"] == "local-embed"
-    leftovers = [p for p in (tmp_path / "home").glob("*.building*") if p != foreign]
-    assert leftovers == []  # свой staging убран после успеха
-    assert foreign.exists()  # чужой staging не тронут
-    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2  # swap состоялся
+    pointed = Path(out["db"])
+    assert pointed.is_absolute() and pointed.exists() and pointed != old_db
+    assert old_db.exists()  # старый никогда не удаляется
+    assert ps.load_registry()["p"]["db"] == str(pointed)
+    assert ps.stats(ps.load_registry()["p"])["files"]["indexed"] == 2
 
 
 def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project):
-    # сбой сборки в активный профиль: активный файл байт-в-байт цел, мусора нет
+    # сбой сборки в активный профиль: активный байт-в-байт, новых БД нет, реестр цел
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
     active = ps.db_path(project)
     before = active.read_bytes()
-    # staging параллельного (чужого) вызова — наша чистка его не трогает
-    foreign = Path(str(active) + ".other-process.building")
-    foreign.write_bytes(b"foreign")
+    home = tmp_path / "home"
+    dbs_before = sorted(p.name for p in home.glob("*.db"))
 
     def _down(*a, **k):
         raise ps.EmbedDown(ps.EMBED_DOWN)
@@ -601,10 +602,9 @@ def test_failed_reindex_active_db_byte_identical(tmp_path, monkeypatch, project)
     with pytest.raises(ps.EmbedDown):
         ps.reindex_project("p", "local-embed")
     assert active.read_bytes() == before  # активный индекс не тронут
-    leftovers = [p for p in (tmp_path / "home").glob("*.building*") if p != foreign]
-    assert leftovers == []  # свой staging убран
-    assert foreign.exists()  # чужой staging пережил нашу ошибку
-    assert "models" not in ps.load_registry()["p"]
+    assert sorted(p.name for p in home.glob("*.db")) == dbs_before  # новых БД нет
+    reg = ps.load_registry()["p"]
+    assert "models" not in reg and "db" not in reg  # реестр не тронут
 
 
 def test_reindex_works_while_active_provider_unavailable(
@@ -627,7 +627,7 @@ def test_reindex_works_while_active_provider_unavailable(
     monkeypatch.setattr(ps, "model_id", model_id_down)
     out = ps.reindex_project("p", "e2")  # не должен спотыкаться об активный
     assert out["models"]["embed"] == "e2"
-    assert not list((tmp_path / "home").glob("*.building*"))
+    assert Path(out["db"]).exists()  # указатель ведёт на построенный файл
 
 
 def test_reindex_without_embed_refreshes_active(tmp_path, monkeypatch, project):
@@ -777,29 +777,27 @@ def test_empty_embed_publishes_resolved_id(tmp_path, monkeypatch, project):
     out = ps.set_project_models("p", embed="")
     assert out["models"]["embed"] == "local-embed"
     ps.reindex_project("p", "")
-    assert ps.load_registry()["p"]["models"]["embed"] == "local-embed"
-    assert not list((tmp_path / "home").glob("*.building*"))
+    reg = ps.load_registry()["p"]
+    assert reg["models"]["embed"] == "local-embed"
+    assert Path(reg["db"]).exists()  # указатель на построенный файл
 
 
-# --- ревью Task 2 (3): уникальный staging, lock публикации, откат .old ---
+# --- ревью Task 2 (4): указатель вместо rename, свежий файл на сборку ---
 
 
-def test_staging_paths_unique_and_cleanup_own_only(tmp_path):
-    final = tmp_path / "abc123.db"
-    a, b = ps._staging_path(final), ps._staging_path(final)
-    assert a != b and a.parent == final.parent and a.name.endswith(".building")
-    foreign = tmp_path / "abc123.db.other-process.building"
-    foreign.write_bytes(b"foreign")
-    a.write_bytes(b"mine")
-    ps._drop_staging(a)
-    assert not a.exists()  # своё убрано
-    assert foreign.exists()  # чужой staging не тронут
+def test_fresh_db_paths_unique(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ep = ps.provider_for(project, "embed")
+    a, b = ps._fresh_db_path(project, ep), ps._fresh_db_path(project, ep)
+    assert a != b and a.parent == ps.cache_dir() and a.suffix == ".db"
+    assert a.name.startswith(ps._index_key(project, ep) + ".")  # база — ключ пары
 
 
 @pytest.mark.skipif(os.name == "nt", reason="flock работает по-другому на Windows")
 def test_publication_holds_final_index_lock(tmp_path, monkeypatch, project):
-    # swap+save обязаны идти под тем же per-index lock, что и update: иначе
-    # index мог бы держать final/WAL открытыми во время os.replace
+    # запись указателя в реестр обязана идти под тем же per-index lock, что и
+    # update: параллельный index не может писать в активный индекс во время
+    # переключения
     import fcntl
 
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
@@ -829,14 +827,16 @@ def test_publication_holds_final_index_lock(tmp_path, monkeypatch, project):
     assert held == [True]  # save_registry вызван ровно под занятым финальным lock
 
 
-def test_registry_save_failure_restores_old_index(tmp_path, monkeypatch, project):
-    # сбой записи реестра после swap: старый индекс возвращается из .old,
-    # мусора (.old/.building) не остаётся, реестр не переключён
+def test_registry_save_failure_keeps_old_index(tmp_path, monkeypatch, project):
+    # сбой записи реестра: построенный файл убран, активный байт-в-байт,
+    # мусора нет, реестр не переключён (механизма .old больше нет вовсе)
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
     active = ps.db_path(project)
     before = active.read_bytes()
+    home = tmp_path / "home"
+    dbs_before = sorted(p.name for p in home.glob("*.db"))
 
     def boom(reg):
         raise OSError("disk full")
@@ -844,10 +844,11 @@ def test_registry_save_failure_restores_old_index(tmp_path, monkeypatch, project
     monkeypatch.setattr(ps, "save_registry", boom)
     with pytest.raises(RuntimeError, match="удалась"):
         ps.reindex_project("p", "local-embed")
-    assert active.read_bytes() == before  # резерв вернулся байт-в-байт
-    home = tmp_path / "home"
-    assert not list(home.glob("*.building*")) and not list(home.glob("*.old"))
-    assert "models" not in ps.load_registry()["p"]  # save падал — записи не было
+    assert active.read_bytes() == before  # активный не тронут
+    assert sorted(p.name for p in home.glob("*.db")) == dbs_before  # сборка убрана
+    assert not list(home.glob("*.old"))  # .old не используется вовсе
+    reg = ps.load_registry()["p"]
+    assert "models" not in reg and "db" not in reg  # save падал — записи не было
 
 
 def test_add_provider_rejects_bad_scheme_and_host(tmp_path, monkeypatch):
@@ -856,6 +857,7 @@ def test_add_provider_rejects_bad_scheme_and_host(tmp_path, monkeypatch):
         "https:/user:pass@host/v1",  # битая схема: authority нет, креды в path
         "ftp://host/v1",  # не http(s)
         "http:///v1",  # хоста нет
+        "https://user:pass/word@host/v1",  # битый порт (netloc «user:pass»)
     ):
         with pytest.raises(SystemExit, match="api_key_env"):
             ps.add_provider("m", "embed", bad)
@@ -874,3 +876,55 @@ def test_add_provider_rejects_bad_scheme_and_host(tmp_path, monkeypatch):
             ]
         )
     assert "pass@" not in str(e.value) and "user:" not in str(e.value)
+
+
+def test_redact_url_reconstructs_without_userinfo():
+    # пересборка scheme://host[:port]/path: userinfo падает безусловно
+    assert ps._redact_url("https://user:pass@host/v1") == "https://host/v1"
+    assert ps._redact_url("https://HOST:8443/v1?a=b#f") == "https://host:8443/v1?a=b#f"
+    assert ps._redact_url("http://[::1]:8080/v1") == "http://[::1]:8080/v1"
+    # битый порт/authority → плейсхолдер, сырым кредам — нет
+    assert ps._redact_url("https://user:pass/word@host/v1") == "<некорректный url>"
+    assert ps._redact_url("https:/user:pass@host/v1") == "<некорректный url>"
+    assert ps._redact_url("0") == "0"  # маркер «выкл» — не URL, кредов нет
+
+
+def test_index_after_switch_writes_to_pointed_db(tmp_path, monkeypatch, project):
+    # после переключения «index» пишет в УКАЗАННЫЙ файл, старый не трогается
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)  # старый индекс: a.md
+    old_db = ps.db_path(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    out = ps.reindex_project("p", "e2")
+    pointed = Path(out["db"])
+    Path(project["root"], "b.md").write_text("новый файл", encoding="utf-8")
+    ps.update(ps.load_registry()["p"])  # то, что делает CLI index
+
+    def files_in(path):
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            return con.execute("select count(*) from files").fetchone()[0]
+        finally:
+            con.close()
+
+    assert files_in(pointed) == 2  # писалось в указанный файл
+    assert files_in(old_db) == 1  # старый индекс не тронут
+
+
+def test_changing_embed_profile_drops_db_pointer(tmp_path, monkeypatch, project):
+    # указатель строился под конкретный профиль: смена назначения без reindex
+    # снимает его (иначе поиск эмбедил бы новым профилем по старым векторам),
+    # повторное назначение того же профиля указатель сохраняет
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.save_registry({"p": project})
+    ps.update(project)
+    ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
+    out = ps.reindex_project("p", "e2")
+    assert ps.load_registry()["p"]["db"] == out["db"]
+    ps.set_project_models("p", embed="e2")  # та же назначка — указатель остаётся
+    assert ps.load_registry()["p"]["db"] == out["db"]
+    ps.set_project_models("p", embed="local-embed")  # смена — указатель снят
+    reg = ps.load_registry()["p"]
+    assert "db" not in reg
+    assert ps.db_path(reg) == ps.db_path(project)  # снова считается по профилю

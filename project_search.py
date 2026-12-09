@@ -27,18 +27,27 @@ KINDS = ("code", "text", "wiki")
 
 
 def _redact_url(url: str) -> str:
-    """URL без userinfo для печати: в netloc отбрасывается всё до ПОСЛЕДНЕГО @
-    (пароль может содержать @). Authority не выделена (битая схема вида
-    https:/user:pass@host/v1 — creds уехали в path) или url не парсится:
-    плейсхолдер, сырым таким строкам место только в запросах, не в логах."""
+    """URL без userinfo: пересобираем scheme://hostname[:port]/path — userinfo
+    отбрасывается безусловно (пароль с @, битые формы). Ошибка парсинга, битый
+    порт или отсутствие authority → плейсхолдер; не-URL без «@» (маркер «0»)
+    возвращается как есть — кредов в нём нет."""
     try:
         parts = urllib.parse.urlsplit(url)
-        if not parts.netloc and "@" in url:
+        if not parts.scheme:
+            return "<некорректный url>" if "@" in url else url
+        host = parts.hostname
+        port = parts.port  # битый/вне диапазона → ValueError
+        if not host:
             return "<некорректный url>"
-        netloc = parts.netloc
-        if "@" in netloc:
-            netloc = netloc.rsplit("@", 1)[-1]
-        return parts._replace(netloc=netloc).geturl()
+        if ":" in host:  # IPv6: hostname без скобок — обратно в скобки
+            host = f"[{host}]"
+        netloc = host if port is None else f"{host}:{port}"
+        out = f"{parts.scheme}://{netloc}{parts.path}"
+        if parts.query:
+            out += f"?{parts.query}"
+        if parts.fragment:
+            out += f"#{parts.fragment}"
+        return out
     except ValueError:
         return "<некорректный url>"
 
@@ -232,6 +241,7 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
         raise SystemExit("Нужен url провайдера")
     try:
         parts = urllib.parse.urlsplit(url)
+        parts.port  # битый порт (host:99999, user:pass без @) → отказ ниже
         # «0» — маркер «выключен» у реранкера (семантика provider_for), не URL
         ok = (url == "0" and type == "rerank") or (
             parts.scheme in ("http", "https") and bool(parts.hostname)
@@ -239,7 +249,7 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
         has_userinfo = "@" in parts.netloc or (
             not parts.netloc and "@" in url  # битая схема: https:/user:pass@host/...
         )
-    except ValueError:  # битые скобки и т.п. — тоже отказ
+    except ValueError:  # битые скобки/порт и т.п. — тоже отказ
         ok, has_userinfo = False, True
     if not ok or has_userinfo:
         # сам url в ошибку не включаем: он и есть небезопасная часть
@@ -464,23 +474,27 @@ def set_project_models(
                 changes[kind] = models["embed"] = resolved["id"]
         reg = load_registry()
         entry = reg[cfg["id"]]
+        old_embed = (entry.get("models") or {}).get("embed")
         entry["models"] = {**(entry.get("models") or {}), **changes}  # merge, не замена
+        if "embed" in changes and changes["embed"] != old_embed:
+            # указатель строился под прежний профиль — без reindex он вёл бы
+            # поиск на чужие векторы; снимаем, путь снова считается по профилю
+            entry.pop("db", None)
         save_registry(reg)
         return entry
 
 
-def _staging_path(final: Path) -> Path:
-    """Уникальный staging на вызов (`<final>.<pid>-<uuid>.building`): параллельные
-    reindex в одну цель не делят .building и не чужие файлы друг друга; чистка
-    работает только со своим именем. Финальный per-index lock остаётся точкой
-    координации публикации."""
-    return Path(f"{final}.{os.getpid()}-{uuid.uuid4().hex[:12]}.building")
+def _fresh_db_path(cfg: dict, profile: dict) -> Path:
+    """Уникальный новый файл для очередной сборки: база от ключа пары (проект,
+    профиль, модель) + uuid вызова — параллельные reindex не делят файл и не
+    перезаписывают старые индексы."""
+    return cache_dir() / f"{_index_key(cfg, profile)}.{uuid.uuid4().hex[:12]}.db"
 
 
-def _drop_staging(staging: Path) -> None:
-    """Остатки СВОЕЙ staged-сборки (имя уникально): сам файл, progress, lock, wal/shm.
-    Ошибка удаления не должна маскировать исходный сбой сборки."""
-    for p in staging.parent.glob(staging.name + "*"):
+def _drop_built(built: Path) -> None:
+    """Неудачная сборка: сам файл и всё семейство его уникального имени
+    (wal/shm, progress, lock). Старые индексы затронуться не могут."""
+    for p in built.parent.glob(built.name + "*"):
         with contextlib.suppress(OSError):
             p.unlink()
 
@@ -488,19 +502,19 @@ def _drop_staging(staging: Path) -> None:
 def reindex_project(
     pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
 ) -> dict:
-    """Смена профиля эмбеддингов через staged-сборку: цель резолвится ОДИН раз
-    в начале, update получает этот объект и строит в уникальный
-    <final>.<pid>-<uuid>.building (cfg с _db_override) — активная БД и активный
-    профиль во время сборки не трогаются, даже если активный провайдер недоступен,
-    а параллельные reindex не делят staging. При успехе: под финальным per-index
-    lock — сверка идентичности профиля (id,type,url,model,api_key_env,timeout) и
-    realpath(root) с пойманными значениями, wal/shm финала сняты, старый индекс
-    убран в <final>.old → os.replace(staging, final) → запись models.embed в
-    реестр → .old удалён; при сбое записи .old возвращается на место.
-    embed=None — пересборка активного индекса без переключения (как index).
-    При ошибке staging удаляется, активный индекс и профиль не меняются.
-    EmbedDown — наружу (main → rc 1); прочие ошибки — RuntimeError (SystemExit
-    только в CLI). progress при успехе обогащается changed/gone/chunks (CLI)."""
+    """Смена профиля эмбеддингов через УКАЗАТЕЛЬ на индекс: цель резолвится ОДИН
+    раз, update строит в уникальный новый файл <key>.<uuid>.db (cfg с
+    _db_override) — активная БД не переименовывается и не трогается, активный
+    провайдер может быть недоступен, параллельные reindex не мешают друг другу.
+    При успехе в реестр пишется models.embed = id цели и cfg["db"] =
+    построенный путь (абсолютный): переключение без rename, WAL/старые файлы
+    не задеты. При ошибке построенный файл удаляется целиком, реестр и активный
+    индекс не меняются; старые индексы не удаляются никогда. embed=None —
+    пересборка активного (указанного) индекса без переключения (как index).
+    Идентичность профиля (id,type,url,model,api_key_env,timeout) и realpath(root)
+    сверяются до публикации. EmbedDown — наружу (main → rc 1); прочие ошибки —
+    RuntimeError (SystemExit только в CLI). progress при успехе обогащается
+    changed/gone/chunks (CLI)."""
     try:
         cfg = resolve_project(pid)
     except SystemExit as e:
@@ -513,18 +527,14 @@ def reindex_project(
 
     target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
     ep = provider_for(target, "embed")  # резолв один раз: объект уходит в update
-    final = db_path(target, ep)  # только цель: активный провайдер не опрашивается
-    staging = _staging_path(final)  # свой .building на вызов: параллельные не мешают
-    _drop_staging(staging)  # остатки своей же прошлой сборки (имя уникально)
-    old = Path(str(final) + ".old")
+    built = _fresh_db_path(target, ep)  # свой новый файл на вызов
     captured_root = os.path.realpath(cfg["root"])
     try:
         changed, gone, chunks = update(
-            {**target, "_db_override": str(staging)}, progress, log, profile=ep
+            {**target, "_db_override": str(built)}, progress, log, profile=ep
         )
-        # тот же per-index lock, что у update: пока он взят, ни один index не держит
-        # final/WAL открытыми; реестр — вторым и коротким (циклов локов нет:
-        # update/индексатор реестра не ждут)
+        # тот же per-index lock, что у update, по активному индексу (указатель
+        # или вычисленный путь); реестр — вторым и коротким (циклов локов нет)
         with _index_lock(target, ep):
             with _registry_lock():
                 prov = load_providers()
@@ -542,41 +552,19 @@ def reindex_project(
                     raise RuntimeError(
                         "корень проекта изменился во время сборки; повторите"
                     )
-                # wal/shm финала: писатели держат этот же lock, значит файлы либо
-                # брошены упавшим писателем, либо от читателей старого inode —
-                # новый final не должен унаследовать wal для replay; SQLite
-                # создаст свои при первом открытии нового файла
-                moved_old = False
                 try:
-                    for suffix in ("-wal", "-shm"):
-                        Path(str(final) + suffix).unlink(missing_ok=True)
-                    if final.exists():
-                        old.unlink(missing_ok=True)  # остаток публикации без unlink
-                        os.replace(final, old)  # старый индекс в резерв до подмены
-                        moved_old = True
-                    os.replace(staging, final)  # атомарная подмена до записи реестра
                     # '' → id резолвленного профиля, не пустая строка
                     entry["models"] = {
                         **(entry.get("models") or {}),
                         "embed": embed if embed else ep["id"],
                     }
+                    entry["db"] = str(built)  # абсолютный путь: смена указателя
                     save_registry(reg)
-                except BaseException as e:
-                    # публикация не доехала: резерв назад, если убирали; staging
-                    # убирает внешний handler
-                    if moved_old:
-                        with contextlib.suppress(OSError):
-                            os.replace(old, final)
-                    if isinstance(e, OSError):  # диск/права — строка, а не traceback
-                        raise RuntimeError(f"публикация индекса не удалась: {e}") from e
-                    raise
-                if moved_old:  # реестр записан — резерв больше не нужен
-                    with contextlib.suppress(OSError):
-                        old.unlink()
+                except OSError as e:  # диск/права — строка, а не traceback
+                    raise RuntimeError(f"публикация индекса не удалась: {e}") from e
     except BaseException:
-        _drop_staging(staging)  # активный индекс не тронут: staging уходит целиком
+        _drop_built(built)  # неудачная сборка уходит целиком, реестр не тронут
         raise
-    _drop_staging(staging)  # после replace: progress/lock/wal своего staging-пути
     if progress is not None:
         progress.update(changed=changed, gone=gone, chunks=chunks)
     return entry
@@ -957,26 +945,34 @@ def embed_prefix(kind: str) -> str:
     return "task: code retrieval | " if kind == "code" else "task: search result | "
 
 
+def _index_key(cfg: dict, profile: dict) -> str:
+    """sha1-ключ индекса пары: realpath(root) + id профиля + её модель + id проекта."""
+    key = (
+        os.path.realpath(cfg["root"])
+        + "\0"
+        + profile["id"]
+        + "\0"
+        + model_id(profile)
+        + "\0"
+        + cfg["id"]
+    )
+    return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
 def db_path(cfg: dict, profile: dict | None = None) -> Path:
     # id в ключе: разные проекты с одним root (напр. код и wiki) получают свои индексы;
     # профиль эмбеддингов + его модель — смена профиля даёт новый индекс, старый остаётся.
     # profile — уже разрешённый профиль: писатель передаёт свой, чтобы ключ и запросы
     # не разъехались при параллельной правке cfg["models"].
     if override := cfg.get("_db_override"):
-        # staged reindex: сборка в <final>.building — тем же путём живут БД, lock
-        # и прогресс-файл (db_for/_index_lock/progress_path идут через db_path)
+        # внутренняя сборка reindex: путь очередного уникального файла, выше
+        # указателя (db_for/_index_lock/progress_path идут через db_path)
         return Path(override)
+    if pointer := cfg.get("db"):
+        # указатель из реестра: переключение reindex — смена пути, без rename
+        return Path(pointer)
     ep = profile if profile is not None else provider_for(cfg, "embed")
-    key = (
-        os.path.realpath(cfg["root"])
-        + "\0"
-        + ep["id"]
-        + "\0"
-        + model_id(ep)
-        + "\0"
-        + cfg["id"]
-    )
-    return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
+    return cache_dir() / (_index_key(cfg, ep) + ".db")
 
 
 def db_for(

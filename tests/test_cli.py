@@ -402,12 +402,14 @@ def test_reindex_cli_failure_keeps_old_profile(
     assert ps.main(["index", "p"]) == 0
     capsys.readouterr()
     old_db = ps.db_path(ps.load_registry()["p"])
+    dbs_before = sorted(p.name for p in (tmp_path / "home").glob("*.db"))
     ps.add_provider("bad", "embed", "http://127.0.0.1:1/v1/embeddings")
     monkeypatch.setattr(ps, "embed", _down)  # сборка нового индекса падает
     assert ps.main(["reindex", "p", "--embed", "bad"]) == 1
     assert "не отвечает" in capsys.readouterr().err
-    assert not list((tmp_path / "home").glob("*.building*"))  # staging убран
+    # построенный файл убран целиком: новых БД не появилось
+    assert sorted(p.name for p in (tmp_path / "home").glob("*.db")) == dbs_before
     reg = ps.load_registry()["p"]
-    assert "models" not in reg  # профиль не переключился
+    assert "models" not in reg and "db" not in reg  # профиль не переключился
     assert ps.provider_for(reg, "embed")["id"] == "local-embed"
     assert old_db.exists()
