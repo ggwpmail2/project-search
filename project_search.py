@@ -20,7 +20,7 @@ KINDS = ("code", "text", "wiki")
 EMBED_URL = os.environ.get(
     "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
 )
-EMBED_DOWN = f"Сервер эмбеддингов не отвечает ({EMBED_URL}). Запусти сервер эмбеддингов и повтори."
+EMBED_DOWN = f"Сервер эмбеддингов не отвечает (PROJECT_SEARCH_EMBED_URL={EMBED_URL}). Запусти сервер эмбеддингов и повтори."
 BATCH = 16
 SCHEMA = 1
 
@@ -409,11 +409,20 @@ def embed(texts, shrink=3):
         raise RuntimeError(f"сервер эмбеддингов вернул {e.code}: {msg[:200]}") from e
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         raise EmbedDown(EMBED_DOWN) from e
+    # ответ должен содержать ровно один вектор на вход с индексами 0..n-1:
+    # иначе zip() ниже молча теряет чанки, а сохранённый mtime пропустит файл в следующий раз
+    if sorted(d.get("index", -1) for d in data) != list(range(len(texts))):
+        raise RuntimeError(
+            f"сервер эмбеддингов вернул {len(data)} векторов на {len(texts)} входов"
+        )
     v = np.array(
         [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
         dtype=np.float32,
     )
-    return v / np.linalg.norm(v, axis=1, keepdims=True)
+    norms = np.linalg.norm(v, axis=1)
+    if not np.all(np.isfinite(v)) or np.any(norms == 0):
+        raise RuntimeError("сервер эмбеддингов вернул нулевой или некорректный вектор")
+    return v / norms[:, None]
 
 
 _model = None
@@ -443,25 +452,38 @@ def db_path(cfg: dict) -> Path:
 
 def db_for(cfg: dict) -> sqlite3.Connection:
     db = sqlite3.connect(db_path(cfg), timeout=60, check_same_thread=False)
-    db.execute("pragma journal_mode=wal")
-    db.executescript(
-        """
-        create table if not exists meta(k text primary key, v text);
-        create table if not exists files(path text primary key, kind text, mtime real);
-        create table if not exists chunks(path text, kind text, l1 int, l2 int,
-                                          head text, body text, vec blob);
-        create index if not exists chunks_path on chunks(path);
-        create virtual table if not exists fts_code using fts5(text, tokenize='porter unicode61');
-        create virtual table if not exists fts_text using fts5(text, tokenize='unicode61 remove_diacritics 2');
-    """
-    )
-    if db.execute("select v from meta where k='schema'").fetchone() != (str(SCHEMA),):
+    try:
+        db.execute("pragma journal_mode=wal")
         db.executescript(
-            "delete from files; delete from chunks; delete from fts_code; delete from fts_text;"
+            """
+            create table if not exists meta(k text primary key, v text);
+            create table if not exists files(path text primary key, kind text, mtime real);
+            create table if not exists chunks(path text, kind text, l1 int, l2 int,
+                                              head text, body text, vec blob);
+            create index if not exists chunks_path on chunks(path);
+            create virtual table if not exists fts_code using fts5(text, tokenize='porter unicode61');
+            create virtual table if not exists fts_text using fts5(text, tokenize='unicode61 remove_diacritics 2');
+        """
         )
-        db.execute("insert or replace into meta values('schema', ?)", (str(SCHEMA),))
-    db.execute("insert or replace into meta values('root', ?)", (cfg["root"],))
-    db.commit()
+        # проверка версии и зачистка — один write-transaction (BEGIN IMMEDIATE берёт
+        # write-lock сразу): иначе два процесса могут оба увидеть старую схему и затереть
+        # свежие строки друг друга
+        db.execute("begin immediate")
+        if db.execute("select v from meta where k='schema'").fetchone() != (
+            str(SCHEMA),
+        ):
+            for t in ("files", "chunks", "fts_code", "fts_text"):
+                db.execute(f"delete from {t}")
+            db.execute(
+                "insert or replace into meta values('schema', ?)", (str(SCHEMA),)
+            )
+        db.execute("insert or replace into meta values('root', ?)", (cfg["root"],))
+        db.commit()
+    except BaseException:
+        with contextlib.suppress(sqlite3.Error):
+            db.rollback()
+        db.close()
+        raise
     return db
 
 
@@ -484,10 +506,15 @@ def changes(cfg: dict, db) -> tuple[list[str], set[str], dict]:
     """(изменённые/новые, удалённые, path -> (kind, mtime)) по сравнению с таблицей files."""
     known = {p: (k, m) for p, k, m in db.execute("select path, kind, mtime from files")}
     root = cfg["root"]
-    current = {
-        f: (kind, os.path.getmtime(os.path.join(root, f)))
-        for f, kind in list_files(cfg)
-    }
+    current = {}
+    for f, kind in list_files(cfg):
+        try:
+            m = os.path.getmtime(os.path.join(root, f))
+        except (
+            FileNotFoundError
+        ):  # исчез между обходом и stat: пропуск, не падение всего update
+            continue
+        current[f] = (kind, m)
     return (
         [f for f, v in current.items() if known.get(f) != v],
         known.keys() - current.keys(),
@@ -499,50 +526,69 @@ def update(
     cfg: dict, progress: dict | None = None, log=lambda *a: None
 ) -> tuple[int, int, int]:
     db = db_for(cfg)
-    changed, gone, current = changes(cfg, db)
-    for f in gone:
-        drop_path(db, f)
-        db.execute("delete from files where path=?", (f,))
-    db.commit()
-    if progress is not None:
-        progress.update(done=0, total=len(changed))
-    n = 0
-    root = cfg["root"]
-    for k, f in enumerate(changed, 1):
-        kind = current[f][0]
-        with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
-            parts = chunks_for(kind, fh.read())
-        prefix = embed_prefix(kind)
-        rows = []
-        for i in range(0, len(parts), BATCH):
-            part = parts[i : i + BATCH]
-            vecs = embed(
-                [
-                    prefix + f"title: {head or f} | text: {body}"
-                    for _, _, head, body in part
+    try:
+        changed, gone, current = changes(cfg, db)
+        for f in gone:
+            drop_path(db, f)
+            db.execute("delete from files where path=?", (f,))
+            db.commit()  # per-file commit и для удалений
+        if progress is not None:
+            progress.update(done=0, total=len(changed))
+        n = 0
+        root = cfg["root"]
+        for k, f in enumerate(changed, 1):
+            kind = current[f][0]
+            try:
+                with open(
+                    os.path.join(root, f), encoding="utf-8", errors="replace"
+                ) as fh:
+                    parts = chunks_for(kind, fh.read())
+            except FileNotFoundError:  # исчез между обходом и чтением
+                continue
+            prefix = embed_prefix(kind)
+            rows = []
+            for i in range(0, len(parts), BATCH):
+                part = parts[i : i + BATCH]
+                vecs = embed(
+                    [
+                        prefix + f"title: {head or f} | text: {body}"
+                        for _, _, head, body in part
+                    ]
+                )
+                if len(vecs) != len(
+                    part
+                ):  # молча потерянные чанки + сохранённый mtime = дыра
+                    raise RuntimeError(
+                        f"embed вернул {len(vecs)} векторов на {len(part)} чанков"
+                    )
+                rows += [
+                    (f, kind, a, b, head, body, v.tobytes())
+                    for (a, b, head, body), v in zip(part, vecs)
                 ]
-            )
-            rows += [
-                (f, kind, a, b, head, body, v.tobytes())
-                for (a, b, head, body), v in zip(part, vecs)
-            ]
-        drop_path(db, f)
-        for row in rows:
-            rowid = db.execute(
-                "insert into chunks values(?,?,?,?,?,?,?)", row
-            ).lastrowid
+            drop_path(db, f)
+            for row in rows:
+                rowid = db.execute(
+                    "insert into chunks values(?,?,?,?,?,?,?)", row
+                ).lastrowid
+                db.execute(
+                    f"insert into {('fts_code' if kind == 'code' else 'fts_text')}(rowid, text) values(?, ?)",
+                    (rowid, fts_row(kind, row[0], row[4], row[5])),
+                )
             db.execute(
-                f"insert into {('fts_code' if kind == 'code' else 'fts_text')}(rowid, text) values(?, ?)",
-                (rowid, fts_row(kind, row[0], row[4], row[5])),
+                "insert or replace into files values(?,?,?)", (f, kind, current[f][1])
             )
+            db.commit()
+            n += len(rows)
+            if progress is not None:
+                progress["done"] = k
+            log(f"{k}/{len(changed)} файлов")
         db.execute(
-            "insert or replace into files values(?,?,?)", (f, kind, current[f][1])
+            "insert or replace into meta values('updated', ?)", (str(time.time()),)
         )
         db.commit()
-        n += len(rows)
-        if progress is not None:
-            progress["done"] = k
-        log(f"{k}/{len(changed)} файлов")
-    db.execute("insert or replace into meta values('updated', ?)", (str(time.time()),))
-    db.commit()
-    return len(changed), len(gone), n
+        return len(changed), len(gone), n
+    except BaseException:
+        db.rollback()  # не дописывать половину файла при ошибке (embed/DB)
+        raise
+    finally:
+        db.close()
