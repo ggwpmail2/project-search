@@ -1,4 +1,5 @@
 import json
+import threading
 import urllib.error
 
 import pytest
@@ -302,7 +303,8 @@ def test_status_and_errors_do_not_leak_token(tmp_path, monkeypatch, capsys):
     with pytest.raises(RuntimeError) as e:
         ps.embed(["x"], ps.provider_for(cfg, "embed"))
     assert "topsecret" not in str(e.value)
-    assert "401" in str(e.value) and "api.example" in str(e.value)
+    assert "401" in str(e.value)  # только HTTP-статус: ни URL (креды), ни тела
+    assert "api.example" not in str(e.value)
     # то же в статусе: ошибка пинга — строка, токен не печатается
     ps.status(cfg)
     out = capsys.readouterr().out
@@ -382,3 +384,59 @@ def test_db_path_accepts_resolved_profile(tmp_path, monkeypatch, project):
     # переданный профиль — источник ключа: то же, что и разрешение по cfg
     assert ps.db_path(project, ep) == ps.db_path({**project, "models": {"embed": "e2"}})
     assert ps.db_path(project, ep) != ps.db_path(project)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        '{"local-embed": null, "local-rerank": null}',  # null вместо объекта
+        '{"local-embed": 42}',
+        '{"local-embed": {"type": "embed"}}',  # нет id/url
+        '{"local-embed": {"id": 1, "type": "embed", "url": "u"}}',  # id не строка
+    ],
+)
+def test_malformed_stored_default_falls_back_to_env(tmp_path, monkeypatch, bad):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "RERANK_URL", "http://127.0.0.1:9/v1/rerank")  # env включён
+    cfg = {"id": "p", "root": "/tmp"}
+    ps.load_providers()  # файл существует (сид), затем портим содержимое
+    ps.providers_path().write_text(bad, encoding="utf-8")
+    # валидный JSON с битым значением: fallback на env, без краша и без записи в файл
+    assert ps.provider_for(cfg, "embed")["url"] == ps.EMBED_URL
+    assert ps.provider_for(cfg, "rerank")["url"] == ps.RERANK_URL
+    assert ps.providers_path().read_text(encoding="utf-8") == bad  # не перезаписан
+
+
+def test_model_cache_concurrent_pairs_stay_consistent(tmp_path, monkeypatch):
+    # два потока, один endpoint, разные ключи: барьер держит оба запроса в полёте,
+    # пока кэш пуст — публикация пары должна быть атомарной, каждый получает своё
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "_model", None)
+    barrier = threading.Barrier(2, timeout=10)
+
+    def urlopen(req, timeout=None):
+        auth = req.get_header("Authorization")
+        barrier.wait()  # оба lookup миновали кэш и стоят в HTTP одновременно
+        return _Resp({"data": [{"id": "for-" + auth.split()[-1]}]})
+
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setenv("K1", "v1")
+    monkeypatch.setenv("K2", "v2")
+    url = "https://api.example/v1/embeddings"
+    a = ps.add_provider("a", "embed", url, api_key_env="K1")
+    b = ps.add_provider("b", "embed", url, api_key_env="K2")
+    results = {}
+    lock = threading.Lock()
+
+    def run(p):
+        mid = ps.model_id(p)
+        with lock:
+            results[p["id"]] = mid
+
+    threads = [threading.Thread(target=run, args=(p,)) for p in (a, b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(15)
+        assert not t.is_alive()  # зависший поток = барьер не собрался
+    assert results == {"a": "for-v1", "b": "for-v2"}

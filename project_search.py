@@ -261,18 +261,29 @@ def _env_default_provider(kind: str) -> dict:
     }
 
 
+def _provider_shape_ok(p) -> bool:
+    """Сохранённый профиль — объект с полями транспорта: id/type/url, строки id/url."""
+    return (
+        isinstance(p, dict)
+        and isinstance(p.get("id"), str)
+        and isinstance(p.get("url"), str)
+        and "type" in p
+    )
+
+
 def _stored_default_provider(kind: str) -> dict | None:
     """Дефолтный профиль из providers.json без сида: правка local-* действует
     на неявный выбор сразу, а status/чтение индекса не создают файл (read-only).
-    Стор отсутствует/битый/не тот тип → None — вызывающий падает на env."""
+    Стор отсутствует/битый/не тот тип/не тот объект → None — вызывающий падает
+    на env; файл пользователя при этом не перезаписывается."""
     try:
         p = json.loads(providers_path().read_text(encoding="utf-8"))[
             "local-embed" if kind == "embed" else "local-rerank"
         ]
-        # у rerank пустой url — не битость, а «выключен»: отдаём, решит provider_for
-        return p if p.get("type") == kind and isinstance(p.get("url"), str) else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    # у rerank пустой url — не битость, а «выключен»: отдаём, решит provider_for
+    return p if _provider_shape_ok(p) and p["type"] == kind else None
 
 
 def provider_for(cfg: dict, kind: str) -> dict | None:
@@ -292,6 +303,10 @@ def provider_for(cfg: dict, kind: str) -> dict | None:
                 f"{', '.join(sorted(prov)) or '(нет)'}"
             )
         p = prov[sel]
+        if not _provider_shape_ok(p):
+            raise RuntimeError(
+                f"профиль '{sel}' в providers.json битый: нужны id, type, url"
+            )
         if p["type"] != kind:
             raise RuntimeError(
                 f"профиль '{sel}' имеет тип '{p['type']}', а нужен '{kind}'"
@@ -671,15 +686,14 @@ def embed(texts, profile=None, *, shrink=3):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.load(r)["data"]
     except urllib.error.HTTPError as e:
-        # тело ответа — только для детекта «too large»: оно может эхо-нуть Authorization
+        # тело ответа — только для детекта «too large»: оно может эхо-нуть Authorization;
+        # в ошибку — только HTTP-статус (ни URL — он может содержать креды, ни тело)
         msg = e.read().decode("utf-8", "replace")
         if "too large" in msg and shrink:
             return embed(
                 [t[: len(t) * 2 // 3] for t in texts], profile, shrink=shrink - 1
             )
-        raise RuntimeError(
-            f"сервер эмбеддингов вернул HTTP {e.code}: POST {url}"
-        ) from e
+        raise RuntimeError(f"сервер эмбеддингов вернул HTTP {e.code}") from e
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         raise EmbedDown(_embed_down(profile)) from e
     # ответ должен содержать ровно один вектор на вход с индексами 0..n-1:
@@ -710,15 +724,15 @@ def embed(texts, profile=None, *, shrink=3):
     return out
 
 
-_model = None
-_model_key = None
+_model = None  # кэш одной парой (model, идентичность) — одно присваивание = атомарно;
+# тесты сбрасывают через ps._model = None
 
 
 def model_id(profile=None):
     """id модели: явная model профиля — без сети; иначе GET /models у url.
-    Кэш — по идентичности профиля (id + url + api_key_env): два профиля на одном
-    endpoint с разными ключами не делят чужой id и не пропускают проверку ключа."""
-    global _model, _model_key
+    Кэш — одна пара (model, идентичность профиля id+url+api_key_env): публикация
+    и чтение атомарны, чужая модель не может спариться с чужой проверкой ключа."""
+    global _model
     if profile and profile.get("model"):
         return profile["model"]
     base = profile["url"] if profile else EMBED_URL
@@ -728,19 +742,21 @@ def model_id(profile=None):
         url,
         (profile or {}).get("api_key_env", ""),
     )
-    if _model is None or _model_key != key:
-        headers = {}
-        if profile and (secret := provider_secret(profile)):
-            headers["Authorization"] = f"Bearer {secret}"
-        try:
-            with urllib.request.urlopen(
-                urllib.request.Request(url, headers=headers), timeout=5
-            ) as r:
-                _model = json.load(r)["data"][0]["id"]
-        except Exception as e:
-            raise EmbedDown(_embed_down(profile)) from e
-        _model_key = key
-    return _model
+    cached = _model  # одно чтение пары: проверка ключа и модель — от одного профиля
+    if cached is not None and cached[1] == key:
+        return cached[0]
+    headers = {}
+    if profile and (secret := provider_secret(profile)):
+        headers["Authorization"] = f"Bearer {secret}"
+    try:
+        with urllib.request.urlopen(
+            urllib.request.Request(url, headers=headers), timeout=5
+        ) as r:
+            mid = json.load(r)["data"][0]["id"]
+    except Exception as e:
+        raise EmbedDown(_embed_down(profile)) from e
+    _model = (mid, key)  # публикация пары одним присваиванием
+    return mid  # своё значение, а не перечитанный (возможно, чужой) кэш
 
 
 def embed_prefix(kind: str) -> str:
