@@ -84,3 +84,16 @@ def test_git_listing_handles_nonascii_names(tmp_path):
     (tmp_path / "résumé.md").write_text("x", encoding="utf-8")
     cfg = ps.default_config("p", str(tmp_path), ["text"])
     assert dict(ps.list_files(cfg))["résumé.md"] == "text"
+
+
+def test_git_root_name_ending_with_newline(tmp_path):
+    # каталог "project\n": git печатает toplevel + перевод строки, срезать можно ровно один
+    if not shutil.which("git"):
+        pytest.skip("git недоступен")
+    d = tmp_path / "project\n"
+    (d / ".hidden").mkdir(parents=True)
+    (d / ".hidden" / "a.txt").write_text("x", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "."], cwd=d, check=True)
+    subprocess.run(["git", "add", "-f", ".hidden/a.txt"], cwd=d, check=True)
+    cfg = ps.default_config("p", str(d), ["text"])
+    assert dict(ps.list_files(cfg))[".hidden/a.txt"] == "text"

@@ -162,7 +162,9 @@ def _git_candidates(root: str) -> list[str] | None:
         )
     except (OSError, subprocess.CalledProcessError):  # OSError: git не установлен
         return None
-    if not top.stdout.rstrip("\n") or os.path.realpath(top.stdout.rstrip("\n")) != root:
+    # срезать ровно один перевод строки — терминатор вывода; в имени папки они сохраняются
+    top_path = top.stdout[:-1] if top.stdout.endswith("\n") else top.stdout
+    if not top_path or os.path.realpath(top_path) != root:
         return None
     names = out.stdout.decode("utf-8", "surrogateescape").split("\0")
     # -z: пути без кавычек; дедупликация на случай повтора (трекается + пересоздан)
