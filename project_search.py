@@ -1,14 +1,28 @@
 """project-search: единый движок поиска по проектам (код, тексты, wiki)."""
 
 import contextlib
+import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+import numpy as np
+
 KINDS = ("code", "text", "wiki")
+
+EMBED_URL = os.environ.get(
+    "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
+)
+EMBED_DOWN = f"Сервер эмбеддингов не отвечает ({EMBED_URL}). Запусти сервер эмбеддингов и повтори."
+BATCH = 16
+SCHEMA = 1
 
 CODE = {
     "exts": [".php", ".js", ".ts", ".vue", ".py", ".go"],
@@ -370,3 +384,165 @@ def fts_query_text(query: str) -> str:
         if len(w) > 2 and w.lower() not in STOP_TEXT
     }
     return " OR ".join(f'"{stem(w)}"*' for w in sorted(words))
+
+
+# --- эмбеддинги и SQLite-индекс (адаптировано из textsearch/codesearch) ---
+
+
+class EmbedDown(Exception):
+    pass
+
+
+def embed(texts, shrink=3):
+    req = urllib.request.Request(
+        EMBED_URL,
+        json.dumps({"input": texts}).encode(),
+        {"content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = json.load(r)["data"]
+    except urllib.error.HTTPError as e:
+        msg = e.read().decode("utf-8", "replace")
+        if "too large" in msg and shrink:
+            return embed([t[: len(t) * 2 // 3] for t in texts], shrink - 1)
+        raise RuntimeError(f"сервер эмбеддингов вернул {e.code}: {msg[:200]}") from e
+    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+        raise EmbedDown(EMBED_DOWN) from e
+    v = np.array(
+        [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
+        dtype=np.float32,
+    )
+    return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+
+_model = None
+
+
+def model_id():
+    global _model
+    if _model is None:
+        try:
+            with urllib.request.urlopen(
+                EMBED_URL.rsplit("/embeddings", 1)[0] + "/models", timeout=5
+            ) as r:
+                _model = json.load(r)["data"][0]["id"]
+        except Exception as e:
+            raise EmbedDown(EMBED_DOWN) from e
+    return _model
+
+
+def embed_prefix(kind: str) -> str:
+    return "task: code retrieval | " if kind == "code" else "task: search result | "
+
+
+def db_path(cfg: dict) -> Path:
+    key = os.path.realpath(cfg["root"]) + "\0" + model_id()
+    return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
+
+
+def db_for(cfg: dict) -> sqlite3.Connection:
+    db = sqlite3.connect(db_path(cfg), timeout=60, check_same_thread=False)
+    db.execute("pragma journal_mode=wal")
+    db.executescript(
+        """
+        create table if not exists meta(k text primary key, v text);
+        create table if not exists files(path text primary key, kind text, mtime real);
+        create table if not exists chunks(path text, kind text, l1 int, l2 int,
+                                          head text, body text, vec blob);
+        create index if not exists chunks_path on chunks(path);
+        create virtual table if not exists fts_code using fts5(text, tokenize='porter unicode61');
+        create virtual table if not exists fts_text using fts5(text, tokenize='unicode61 remove_diacritics 2');
+    """
+    )
+    if db.execute("select v from meta where k='schema'").fetchone() != (str(SCHEMA),):
+        db.executescript(
+            "delete from files; delete from chunks; delete from fts_code; delete from fts_text;"
+        )
+        db.execute("insert or replace into meta values('schema', ?)", (str(SCHEMA),))
+    db.execute("insert or replace into meta values('root', ?)", (cfg["root"],))
+    db.commit()
+    return db
+
+
+def fts_row(kind: str, path: str, head: str, body: str) -> str:
+    if kind == "code":
+        return f"{path}\n{body}\n{split_camel(body)}"
+    return f"{path}\n{head}\n{body}"
+
+
+def drop_path(db, path: str) -> None:
+    for fts in ("fts_code", "fts_text"):
+        db.execute(
+            f"delete from {fts} where rowid in (select rowid from chunks where path=?)",
+            (path,),
+        )
+    db.execute("delete from chunks where path=?", (path,))
+
+
+def changes(cfg: dict, db) -> tuple[list[str], set[str], dict]:
+    """(изменённые/новые, удалённые, path -> (kind, mtime)) по сравнению с таблицей files."""
+    known = {p: (k, m) for p, k, m in db.execute("select path, kind, mtime from files")}
+    root = cfg["root"]
+    current = {
+        f: (kind, os.path.getmtime(os.path.join(root, f)))
+        for f, kind in list_files(cfg)
+    }
+    return (
+        [f for f, v in current.items() if known.get(f) != v],
+        known.keys() - current.keys(),
+        current,
+    )
+
+
+def update(
+    cfg: dict, progress: dict | None = None, log=lambda *a: None
+) -> tuple[int, int, int]:
+    db = db_for(cfg)
+    changed, gone, current = changes(cfg, db)
+    for f in gone:
+        drop_path(db, f)
+        db.execute("delete from files where path=?", (f,))
+    db.commit()
+    if progress is not None:
+        progress.update(done=0, total=len(changed))
+    n = 0
+    root = cfg["root"]
+    for k, f in enumerate(changed, 1):
+        kind = current[f][0]
+        with open(os.path.join(root, f), encoding="utf-8", errors="replace") as fh:
+            parts = chunks_for(kind, fh.read())
+        prefix = embed_prefix(kind)
+        rows = []
+        for i in range(0, len(parts), BATCH):
+            part = parts[i : i + BATCH]
+            vecs = embed(
+                [
+                    prefix + f"title: {f or head} | text: {body}"
+                    for _, _, head, body in part
+                ]
+            )
+            rows += [
+                (f, kind, a, b, head, body, v.tobytes())
+                for (a, b, head, body), v in zip(part, vecs)
+            ]
+        drop_path(db, f)
+        for row in rows:
+            rowid = db.execute(
+                "insert into chunks values(?,?,?,?,?,?,?)", row
+            ).lastrowid
+            db.execute(
+                f"insert into {('fts_code' if kind == 'code' else 'fts_text')}(rowid, text) values(?, ?)",
+                (rowid, fts_row(kind, row[0], row[4], row[5])),
+            )
+        db.execute(
+            "insert or replace into files values(?,?,?)", (f, kind, current[f][1])
+        )
+        db.commit()
+        n += len(rows)
+        if progress is not None:
+            progress["done"] = k
+        log(f"{k}/{len(changed)} файлов")
+    db.execute("insert or replace into meta values('updated', ?)", (str(time.time()),))
+    db.commit()
+    return len(changed), len(gone), n
