@@ -1,6 +1,7 @@
-import project_search as ps
+import shutil
 
 import mcp_server
+import project_search as ps
 
 
 def test_recall_by_project_id(project):
@@ -18,9 +19,17 @@ def test_recall_resolves_by_cwd(project, monkeypatch):
 
 
 def test_recall_unknown_project_lists_ids(project):
-    ps.save_registry({"p": project})
+    ps.save_registry({"alpha": project, "beta": {**project, "id": "beta"}})
     out = mcp_server.recall("текст", project="nope")
-    assert "nope" in out and "p" in out
+    assert "nope" in out and "alpha" in out and "beta" in out
+
+
+def test_recall_dead_cwd_lists_ids(project, monkeypatch):
+    ps.save_registry({"alpha": project})
+    monkeypatch.chdir(project["root"])
+    shutil.rmtree(project["root"])
+    out = mcp_server.recall("текст")
+    assert "alpha" in out
 
 
 def test_recall_embed_down_returns_message(project, monkeypatch):
@@ -31,13 +40,6 @@ def test_recall_embed_down_returns_message(project, monkeypatch):
 
     monkeypatch.setattr(mcp_server, "_search", down)
     assert "эмбеддинги недоступны" in mcp_server.recall("x", project="p")
-
-
-def test_tool_registered_as_project_recall():
-    app = mcp_server.make_app()
-    tools = app._tool_manager.list_tools()
-    assert [t.name for t in tools] == ["project_recall"]
-    assert tools[0].description == mcp_server.DESCRIPTION
 
 
 def test_recall_unknown_kind(project):

@@ -2,11 +2,6 @@
 
 import project_search as ps
 
-DESCRIPTION = """Смысловой поиск по проекту: код, книги/заметки и LLM wiki.
-Используй, когда не знаешь точных имён/слов: «где обновляется статус заказа»,
-«откуда у Бейна шрам», «что описано про заказы». Для точных имён и строк — grep.
-Возвращает file:lines, вид, главу/раздел и отрывок."""
-
 
 def _resolve(project):
     reg = ps.load_registry()
@@ -19,6 +14,8 @@ def _resolve(project):
         return ps.resolve_project(None, reg=reg)
     except SystemExit as e:
         return str(e) or f"Укажи project. Доступны: {', '.join(sorted(reg))}."
+    except FileNotFoundError:  # cwd удалён после запуска сервера — os.getcwd() падает
+        return f"Не удалось определить проект по текущей папке. Доступны: {', '.join(sorted(reg)) or '—'}."
 
 
 def _search(project, query, kind, path, k):
@@ -33,13 +30,14 @@ def _search(project, query, kind, path, k):
 def recall(
     query: str, project: str = "", kind: str = "auto", path: str = "", k: int = 8
 ) -> str:
+    """Смысловой поиск по проекту: код, книги/заметки и LLM wiki.
+    Используй, когда не знаешь точных имён/слов: «где обновляется статус заказа»,
+    «откуда у Бейна шрам», «что описано про заказы». Для точных имён и строк — grep.
+    Возвращает file:lines, вид, главу/раздел и отрывок."""
     try:
         return _search(project, query, kind, path, k)
     except ps.EmbedDown as e:
         return str(e)
-
-
-recall.__doc__ = DESCRIPTION  # MCP берёт описание инструмента из docstring
 
 
 def make_app():
