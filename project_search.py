@@ -803,8 +803,9 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
 
 
 def status(cfg: dict) -> None:
-    """Печатает состояние индекса и серверов; недоступный эмбеддинг не скрывает
-    реранкер, а в конце бросает EmbedDown (main печатает сообщение, rc 1)."""
+    """Печатает состояние индекса и серверов. Сбой model lookup/открытия индекса
+    бросает EmbedDown в конце (main: сообщение, rc 1); падение ping при известной
+    модели — только строка «эмбеддинги», rc 0. Реранкер печатается всегда."""
     down: EmbedDown | None = None
     db = None
     idx = files = kinds = when = stale = embs = "—"
@@ -833,9 +834,11 @@ def status(cfg: dict) -> None:
         try:
             embed(["ping"])
             embs = f"{EMBED_URL} ({model_id()}) — работает"
-        except EmbedDown as e:
-            embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
-            down = e
+        except EmbedDown:
+            # индекс открыт, модель известна (кеш model_id): только ping недоступен
+            embs = (
+                f"{EMBED_URL} ({model_id()}) — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+            )
     except EmbedDown as e:
         embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
         down = e

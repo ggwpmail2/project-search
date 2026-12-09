@@ -94,12 +94,13 @@ def test_status_embed_down_reports_rerank_and_rc1(
     assert "не отвечает" in err
     # индекс (путь = хэш модели) недоступен — строки индекса печатаются как "—"
     assert "индекс:      —" in out
-    # известный модельный кеш: индекс виден, реранкер всё равно печатается
+    # модель известна, индекс открыт — падает только ping: пишем аутейдж с моделью, rc 0
     monkeypatch.setattr(ps, "model_id", lambda: "fake")
     rc = ps.main(["status", "p"])
-    assert rc == 1
+    assert rc == 0
     out = capsys.readouterr().out
     assert "реранкер:    0 — отключён" in out and "файлов:      1 из" in out
+    assert "(fake)" in out and "НЕ ОТВЕЧАЕТ" in out
 
 
 def test_embed_down_returns_1(tmp_path, monkeypatch, capsys, fake_model):
