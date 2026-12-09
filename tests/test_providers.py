@@ -249,6 +249,7 @@ def test_db_path_depends_on_embed_profile(tmp_path, monkeypatch, project):
 
 def test_stats_exposes_profile_ids(tmp_path, monkeypatch, project):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PROJECT_SEARCH_RERANK_URL", "0")  # сид: выкл и в сторе
     monkeypatch.setattr(ps, "RERANK_URL", "0")
     s = ps.stats(project)
     assert s["models"] == {"embed": "local-embed", "rerank": None}
@@ -257,12 +258,34 @@ def test_stats_exposes_profile_ids(tmp_path, monkeypatch, project):
     assert s["models"] == {"embed": "e2", "rerank": None}
 
 
-def test_status_shows_profile_ids_without_secrets(
-    tmp_path, monkeypatch, capsys, fake_model
-):
+def test_status_and_errors_do_not_leak_token(tmp_path, monkeypatch, capsys):
+    import io
+
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PROJECT_SEARCH_RERANK_URL", "0")  # сид: реранкер выкл и в сторе
     monkeypatch.setattr(ps, "RERANK_URL", "0")
     monkeypatch.setenv("MY_KEY", "topsecret")
+    monkeypatch.setattr(
+        ps, "_model", None
+    )  # чистый кэш /models: тест независим от порядка
+
+    def urlopen(req, timeout=None):
+        if "api.example" in req.full_url and req.data:  # POST — сервер эхо-нет токен
+            raise urllib.error.HTTPError(
+                req.full_url,
+                401,
+                "denied",
+                {},
+                io.BytesIO(b'{"error": "bad key topsecret"}'),
+            )
+        if req.data:  # локальные эмбеды — успех
+            n = len(json.loads(req.data)["input"])
+            return _Resp(
+                {"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(n)]}
+            )
+        return _Resp({"data": [{"id": "fake"}]})  # GET /models
+
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
     root = tmp_path / "p"
     root.mkdir()
     (root / "a.md").write_text("# Т\n" + "текст " * 100, encoding="utf-8")
@@ -270,16 +293,92 @@ def test_status_shows_profile_ids_without_secrets(
     ps.update(cfg)
     ps.status(cfg)
     out = capsys.readouterr().out
-    assert "local-embed" in out  # id дефолтного профиля виден
-    assert "реранкер" in out and "отключён" in out
-    # профиль с env-ключом: id виден, значение ключа — нет
+    assert "local-embed" in out and "отключён" in out
+    # HTTP-ошибка с токеном в теле: исключение называет method/url/status, не значение
     ps.add_provider(
-        "cloud",
-        "embed",
-        "https://api.example/v1/embeddings",
-        api_key_env="MY_KEY",
+        "cloud", "embed", "https://api.example/v1/embeddings", api_key_env="MY_KEY"
     )
     cfg["models"] = {"embed": "cloud"}
+    with pytest.raises(RuntimeError) as e:
+        ps.embed(["x"], ps.provider_for(cfg, "embed"))
+    assert "topsecret" not in str(e.value)
+    assert "401" in str(e.value) and "api.example" in str(e.value)
+    # то же в статусе: ошибка пинга — строка, токен не печатается
     ps.status(cfg)
     out = capsys.readouterr().out
-    assert "cloud" in out and "topsecret" not in out
+    assert "cloud" in out and "401" in out and "topsecret" not in out
+
+
+def test_search_no_http_when_rerank_opted_out(tmp_path, monkeypatch, fake_model):
+    # выключенный реранкер: query/docs не должны уезжать никуда — ноль HTTP-запросов
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.md").write_text("# Раздел\n" + "текст " * 200, encoding="utf-8")
+    cfg = ps.default_config("p", str(root), ["text"])
+    ps.update(cfg)  # fake embed/model_id: HTTP не нужен вообще
+    calls = []
+
+    def urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        return _Resp({"results": [{"index": 0, "relevance_score": 1.0}]})
+
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    for off in ("", "0"):
+        cfg["models"] = {"rerank": off}
+        _, hits = ps.Index(cfg).search("текст", kind="text")
+        assert hits, "поиск должен работать и без реранкера"
+    assert calls == []  # вызов rerank пропущен целиком, а не ушёл в env-эндпоинт
+    # контроль: без opt-out мок обязан поймать вызов — иначе assert выше пустой
+    cfg.pop("models", None)
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
+    _, hits = ps.Index(cfg).search("текст", kind="text")
+    assert hits and calls, "без opt-out реранкер должен вызываться"
+
+
+def test_implicit_selection_uses_stored_default(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    cfg = {"id": "p", "root": "/tmp"}
+    # стора нет — fallback на env-глобали, файл не создаётся
+    assert ps.provider_for(cfg, "embed")["url"] == ps.EMBED_URL
+    assert not ps.providers_path().exists()
+    prov = ps.load_providers()  # сид
+    prov["local-embed"]["url"] = "http://stored/v1/embeddings"
+    prov["local-rerank"]["url"] = "0"
+    ps.save_providers(prov)
+    # правка local-* действует на неявный выбор без назначения проекту
+    assert ps.provider_for(cfg, "embed")["url"] == "http://stored/v1/embeddings"
+    assert ps.provider_for(cfg, "rerank") is None  # url «0» в сторе = выключен
+    # битый стор — fallback на env, а не ошибка
+    ps.providers_path().write_text("{oops", encoding="utf-8")
+    assert ps.provider_for(cfg, "embed")["url"] == ps.EMBED_URL
+
+
+def test_model_cache_keyed_by_profile_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "_model", None)  # чистый кэш: тест не зависит от порядка
+    seen = []
+
+    def urlopen(req, timeout=None):
+        seen.append(req.get_header("Authorization"))
+        return _Resp({"data": [{"id": f"m{len(seen)}"}]})
+
+    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setenv("K1", "v1")
+    monkeypatch.setenv("K2", "v2")
+    url = "https://api.example/v1/embeddings"
+    a = ps.add_provider("a", "embed", url, api_key_env="K1")
+    b = ps.add_provider("b", "embed", url, api_key_env="K2")
+    assert ps.model_id(a) == "m1"
+    # один endpoint, другой ключ: кэш не отдаёт чужой id и не пропускает Bearer
+    assert ps.model_id(b) == "m2"
+    assert seen == ["Bearer v1", "Bearer v2"]
+
+
+def test_db_path_accepts_resolved_profile(tmp_path, monkeypatch, project):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    ps.add_provider("e2", "embed", "http://127.0.0.1:9/v1/embeddings", model="mm")
+    ep = ps.provider_for({**project, "models": {"embed": "e2"}}, "embed")
+    # переданный профиль — источник ключа: то же, что и разрешение по cfg
+    assert ps.db_path(project, ep) == ps.db_path({**project, "models": {"embed": "e2"}})
+    assert ps.db_path(project, ep) != ps.db_path(project)

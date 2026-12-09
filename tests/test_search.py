@@ -132,6 +132,8 @@ def test_rerank_reorders(multi, monkeypatch):
     idx = ps.Index(multi)
     _, base = idx.search("текст", k=10, kind="text")
     assert len(base) >= 2 and base[0][2] != base[-1][2]
+    # rerank обязан быть включён (иначе вызов пропускается), сервер — мокается ниже
+    monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
     monkeypatch.setattr(
         ps, "rerank", lambda q, docs, *a, **k: list(range(len(docs)))[::-1]
     )

@@ -80,9 +80,9 @@ def _ensure_cache_dir() -> Path:
 
 
 @contextlib.contextmanager
-def _index_lock(cfg):
+def _index_lock(cfg, profile: dict | None = None):
     """Эксклюзивный lock на время всего refresh'а индекса (discovery → commit)."""
-    name = db_path(cfg).name + ".lock"
+    name = db_path(cfg, profile).name + ".lock"
     with (_ensure_cache_dir() / name).open("a", encoding="utf-8") as f:
         if os.name == "nt":
             import msvcrt
@@ -95,10 +95,18 @@ def _index_lock(cfg):
         yield
 
 
+_registry_lock_depth = threading.local()
+
+
 @contextlib.contextmanager
 def _registry_lock():
-    """Эксклюзивный lock на время чтения-изменения-записи реестра.
+    """Эксклюзивный lock на время чтения-изменения-записи реестра/провайдеров.
+    Повторный захват в том же потоке — no-op: flock по второму fd ждал бы вечно,
+    а load_providers() сеет под тем же локом, что и add/remove.
     shortcut: msvcrt.LK_LOCK на Windows ждёт ~100 с и бросает OSError, а не висит."""
+    if getattr(_registry_lock_depth, "held", False):
+        yield
+        return
     with (_ensure_cache_dir() / "registry.lock").open("a", encoding="utf-8") as f:
         if os.name == "nt":
             import msvcrt
@@ -108,7 +116,11 @@ def _registry_lock():
             import fcntl
 
             fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        _registry_lock_depth.held = True
+        try:
+            yield
+        finally:
+            _registry_lock_depth.held = False
 
 
 def load_registry() -> dict[str, dict]:
@@ -137,35 +149,39 @@ def providers_path() -> Path:
 
 
 def load_providers() -> dict[str, dict]:
-    """Профили из providers.json; при первом чтении сеет local-embed/local-rerank из env."""
+    """Профили из providers.json; при первом чтении сеет local-embed/local-rerank из env.
+    Сид идёт под локом с повторной проверкой файла: конкурентный add не затирается."""
     f = providers_path()
     if f.exists():
         return json.loads(f.read_text(encoding="utf-8"))
-    prov = {
-        "local-embed": {
-            "id": "local-embed",
-            "type": "embed",
-            "url": os.environ.get(
-                "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
-            ),
-            "model": "",
-            "api_key_env": "",
-            "timeout": 120,
-        },
-        # env «0»/пусто сеет профиль всё равно: выключение — семантика provider_for
-        "local-rerank": {
-            "id": "local-rerank",
-            "type": "rerank",
-            "url": os.environ.get(
-                "PROJECT_SEARCH_RERANK_URL", "http://127.0.0.1:8087/v1/rerank"
-            ),
-            "model": "",
-            "api_key_env": "",
-            "timeout": 10,
-        },
-    }
-    save_providers(prov)
-    return prov
+    with _registry_lock():
+        if f.exists():  # конкурентное сохранение успело записать — не затирать defaults
+            return json.loads(f.read_text(encoding="utf-8"))
+        prov = {
+            "local-embed": {
+                "id": "local-embed",
+                "type": "embed",
+                "url": os.environ.get(
+                    "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
+                ),
+                "model": "",
+                "api_key_env": "",
+                "timeout": 120,
+            },
+            # env «0»/пусто сеет профиль всё равно: выключение — семантика provider_for
+            "local-rerank": {
+                "id": "local-rerank",
+                "type": "rerank",
+                "url": os.environ.get(
+                    "PROJECT_SEARCH_RERANK_URL", "http://127.0.0.1:8087/v1/rerank"
+                ),
+                "model": "",
+                "api_key_env": "",
+                "timeout": 10,
+            },
+        }
+        save_providers(prov)
+        return prov
 
 
 def save_providers(prov: dict[str, dict]) -> None:
@@ -233,11 +249,36 @@ def provider_secret(p: dict) -> str:
     return val
 
 
+def _env_default_provider(kind: str) -> dict:
+    """Дефолт из env-глобалей: fallback, когда стор отсутствует/битый."""
+    return {
+        "id": "local-embed" if kind == "embed" else "local-rerank",
+        "type": kind,
+        "url": RERANK_URL if kind == "rerank" else EMBED_URL,
+        "model": "",
+        "api_key_env": "",
+        "timeout": 120 if kind == "embed" else 10,
+    }
+
+
+def _stored_default_provider(kind: str) -> dict | None:
+    """Дефолтный профиль из providers.json без сида: правка local-* действует
+    на неявный выбор сразу, а status/чтение индекса не создают файл (read-only).
+    Стор отсутствует/битый/не тот тип → None — вызывающий падает на env."""
+    try:
+        p = json.loads(providers_path().read_text(encoding="utf-8"))[
+            "local-embed" if kind == "embed" else "local-rerank"
+        ]
+        # у rerank пустой url — не битость, а «выключен»: отдаём, решит provider_for
+        return p if p.get("type") == kind and isinstance(p.get("url"), str) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def provider_for(cfg: dict, kind: str) -> dict | None:
     """Профиль транспорта для вида: явный cfg['models'][kind] (rerank «»/'0' — выкл),
-    иначе дефолт вида; неизвестный id — RuntimeError, без молчаливой подмены.
-    Дефолт синтезируется из env-глобалей, без чтения стора: status и чтение индекса
-    остаются read-only и не создают providers.json."""
+    иначе дефолт вида из стора (env — fallback); неизвестный id — RuntimeError,
+    без молчаливой подмены. У rerank пустой/«0» url означает выключение → None."""
     if kind not in ("embed", "rerank"):
         raise RuntimeError(f"неизвестный вид транспорта: {kind}")
     sel = (cfg.get("models") or {}).get(kind)
@@ -255,21 +296,11 @@ def provider_for(cfg: dict, kind: str) -> dict | None:
             raise RuntimeError(
                 f"профиль '{sel}' имеет тип '{p['type']}', а нужен '{kind}'"
             )
-        return p
-    if kind == "rerank":
-        if RERANK_URL in ("", "0"):  # env «0»/пусто = реранкер выключен по умолчанию
-            return None
-        url = RERANK_URL
     else:
-        url = EMBED_URL
-    return {
-        "id": "local-embed" if kind == "embed" else "local-rerank",
-        "type": kind,
-        "url": url,
-        "model": "",
-        "api_key_env": "",
-        "timeout": 120 if kind == "embed" else 10,
-    }
+        p = _stored_default_provider(kind) or _env_default_provider(kind)
+    if kind == "rerank" and p["url"] in ("", "0"):
+        return None  # выключенный реранкер — не ошибка, а отсутствие профиля
+    return p
 
 
 def default_config(pid: str, root: str, kinds: list[str]) -> dict:
@@ -640,12 +671,15 @@ def embed(texts, profile=None, *, shrink=3):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.load(r)["data"]
     except urllib.error.HTTPError as e:
+        # тело ответа — только для детекта «too large»: оно может эхо-нуть Authorization
         msg = e.read().decode("utf-8", "replace")
         if "too large" in msg and shrink:
             return embed(
                 [t[: len(t) * 2 // 3] for t in texts], profile, shrink=shrink - 1
             )
-        raise RuntimeError(f"сервер эмбеддингов вернул {e.code}: {msg[:200]}") from e
+        raise RuntimeError(
+            f"сервер эмбеддингов вернул HTTP {e.code}: POST {url}"
+        ) from e
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         raise EmbedDown(_embed_down(profile)) from e
     # ответ должен содержать ровно один вектор на вход с индексами 0..n-1:
@@ -677,17 +711,24 @@ def embed(texts, profile=None, *, shrink=3):
 
 
 _model = None
-_model_url = ""
+_model_key = None
 
 
 def model_id(profile=None):
-    """id модели: явная model профиля — без сети; иначе GET /models у url (кэш по url)."""
-    global _model, _model_url
+    """id модели: явная model профиля — без сети; иначе GET /models у url.
+    Кэш — по идентичности профиля (id + url + api_key_env): два профиля на одном
+    endpoint с разными ключами не делят чужой id и не пропускают проверку ключа."""
+    global _model, _model_key
     if profile and profile.get("model"):
         return profile["model"]
     base = profile["url"] if profile else EMBED_URL
     url = base.rsplit("/embeddings", 1)[0] + "/models"
-    if _model is None or _model_url != url:
+    key = (
+        (profile or {}).get("id", ""),
+        url,
+        (profile or {}).get("api_key_env", ""),
+    )
+    if _model is None or _model_key != key:
         headers = {}
         if profile and (secret := provider_secret(profile)):
             headers["Authorization"] = f"Bearer {secret}"
@@ -698,7 +739,7 @@ def model_id(profile=None):
                 _model = json.load(r)["data"][0]["id"]
         except Exception as e:
             raise EmbedDown(_embed_down(profile)) from e
-        _model_url = url
+        _model_key = key
     return _model
 
 
@@ -706,10 +747,12 @@ def embed_prefix(kind: str) -> str:
     return "task: code retrieval | " if kind == "code" else "task: search result | "
 
 
-def db_path(cfg: dict) -> Path:
+def db_path(cfg: dict, profile: dict | None = None) -> Path:
     # id в ключе: разные проекты с одним root (напр. код и wiki) получают свои индексы;
-    # профиль эмбеддингов + его модель — смена профиля даёт новый индекс, старый остаётся
-    ep = provider_for(cfg, "embed")
+    # профиль эмбеддингов + его модель — смена профиля даёт новый индекс, старый остаётся.
+    # profile — уже разрешённый профиль: писатель передаёт свой, чтобы ключ и запросы
+    # не разъехались при параллельной правке cfg["models"].
+    ep = profile if profile is not None else provider_for(cfg, "embed")
     key = (
         os.path.realpath(cfg["root"])
         + "\0"
@@ -722,9 +765,12 @@ def db_path(cfg: dict) -> Path:
     return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
 
 
-def db_for(cfg: dict, readonly: bool = False) -> sqlite3.Connection | None:
-    """readonly=True — индекс открывается только для чтения (mode=ro); нет файла — None."""
-    path = db_path(cfg)
+def db_for(
+    cfg: dict, readonly: bool = False, profile: dict | None = None
+) -> sqlite3.Connection | None:
+    """readonly=True — индекс открывается только для чтения (mode=ro); нет файла — None.
+    profile — уже разрешённый профиль эмбеддингов (см. db_path)."""
+    path = db_path(cfg, profile)
     if readonly:
         if not path.exists():
             return None
@@ -816,13 +862,13 @@ def changes(cfg: dict, db) -> tuple[list[str], set[str], dict]:
     )
 
 
-def progress_path(cfg: dict) -> Path:
-    return Path(str(db_path(cfg)) + ".progress.json")
+def progress_path(cfg: dict, profile: dict | None = None) -> Path:
+    return Path(str(db_path(cfg, profile)) + ".progress.json")
 
 
-def _write_progress(cfg: dict, state: dict) -> None:
+def _write_progress(cfg: dict, state: dict, profile: dict | None = None) -> None:
     """Атомарная публикация прогресса в <db>.progress.json (done/total/error/updated)."""
-    path = progress_path(cfg)
+    path = progress_path(cfg, profile)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as h:
@@ -833,9 +879,9 @@ def _write_progress(cfg: dict, state: dict) -> None:
         raise
 
 
-def _read_progress(cfg: dict) -> dict:
+def _read_progress(cfg: dict, profile: dict | None = None) -> dict:
     """{done,total,error,updated} из прогресс-файла; нет/битый файл — нули/None."""
-    p = progress_path(cfg)
+    p = progress_path(cfg, profile)
     try:
         if not p.exists():
             return {"done": 0, "total": 0, "error": None, "updated": None}
@@ -854,16 +900,18 @@ def _read_progress(cfg: dict) -> dict:
 def update(
     cfg: dict, progress: dict | None = None, log=lambda *a: None
 ) -> tuple[int, int, int]:
+    # профиль один на весь update: ключ БД, lock, прогресс и запросы — один профиль,
+    # иначе параллельная правка cfg["models"] смешала бы модель векторов и ключа
+    ep = provider_for(cfg, "embed")
     with _index_lock(
-        cfg
+        cfg, ep
     ):  # сериализация: discovery → commit не переплетается с другим писателем
-        ep = provider_for(cfg, "embed")  # профиль один на весь update
-        db = db_for(cfg)
+        db = db_for(cfg, profile=ep)
         state = {"done": 0, "total": 0, "error": None}
 
         def pub():  # прогресс вспомогателен: сбой записи не должен ронять индексацию
             with contextlib.suppress(OSError):
-                _write_progress(cfg, state)
+                _write_progress(cfg, state, ep)
 
         try:
             pub()  # старт: фиксируем idle-состояние, затирая stale-файл прошлого писателя
@@ -1143,13 +1191,20 @@ class Index:
         ranked = sorted(fused, key=fused.get, reverse=True)
         ranked = [i for i in ranked if not path or path in rows[i][0]]
         top = ranked[:RERANK_N]
-        new = rerank(
-            query,
-            [f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}" for i in top],
-            provider_for(self.cfg, "rerank"),
-        )
-        if new is not None:
-            ranked = [top[j] for j in new] + ranked[RERANK_N:]
+        # профиль None = реранкер выключен: вызов пропускаем целиком, query/docs
+        # не должны уезжать никуда (иначе rerank(None) ушёл бы в env-эндпоинт)
+        rp = provider_for(self.cfg, "rerank")
+        if rp is not None:
+            new = rerank(
+                query,
+                [
+                    f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}"
+                    for i in top
+                ],
+                rp,
+            )
+            if new is not None:
+                ranked = [top[j] for j in new] + ranked[RERANK_N:]
         hits, per = [], {}
         for i in ranked:
             if len(hits) >= k:
@@ -1193,14 +1248,15 @@ def stats(cfg: dict) -> dict:
         "error": None,
     }
     try:
-        s["models"]["embed"] = provider_for(cfg, "embed")["id"]
+        ep = provider_for(cfg, "embed")
+        s["models"]["embed"] = ep["id"]
         rp = provider_for(cfg, "rerank")
         s["models"]["rerank"] = rp["id"] if rp else None
         s["files"]["total"] = len(list_files(cfg))
-        db = db_for(cfg, readonly=True)
+        db = db_for(cfg, readonly=True, profile=ep)
         if db is None:
             return s  # индекса ещё нет — нули и db=None, файл не создаём
-        p = db_path(cfg)
+        p = db_path(cfg, ep)
         s["db"] = str(p)
         try:
             s["files"]["indexed"] = db.execute("select count(*) from files").fetchone()[
@@ -1220,7 +1276,7 @@ def stats(cfg: dict) -> dict:
         finally:
             db.close()
         s["size_mb"] = round(os.path.getsize(p) / 2**20, 2)
-        prog = _read_progress(cfg)  # прогресс/ошибка CLI-писателя из прогресс-файла
+        prog = _read_progress(cfg, ep)  # прогресс/ошибка CLI-писателя из прогресс-файла
         done, total = prog["done"], prog["total"]
         if total and prog["updated"] and time.time() - prog["updated"] > STALE_PROGRESS:
             done = total = (
@@ -1367,9 +1423,9 @@ def status(cfg: dict) -> None:
     down: EmbedDown | None = None
     db = None
     idx = files = kinds = when = stale = embs = "—"
-    ep = provider_for(cfg, "embed")  # дефолт синтезируется из env, без записи стора
+    ep = provider_for(cfg, "embed")  # read-only: дефолт из стора либо env-fallback
     try:
-        db = db_for(cfg, readonly=True)  # нет файла -> None, без mkdir
+        db = db_for(cfg, readonly=True, profile=ep)  # нет файла -> None, без mkdir
     except EmbedDown as e:
         embs = f"{ep['url']} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
         down = e
@@ -1383,7 +1439,7 @@ def status(cfg: dict) -> None:
                 "select kind, count(distinct path), count(*) from chunks group by kind"
             ).fetchall()
             changed, gone, current = changes(cfg, db)
-            path = db_path(cfg)
+            path = db_path(cfg, ep)
             idx = f"{path} ({os.path.getsize(path) / 2**20:.0f} МБ)"
             files = f"{files_n} из {len(current)}, кусков {chunks_n}"
             kinds = (
