@@ -215,6 +215,9 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
         "api_key_env": api_key_env,
         "timeout": timeout if timeout is not None else (120 if type == "embed" else 10),
     }
+    err = _profile_field_error(p)
+    if err is not None:
+        raise SystemExit(f"Некорректный профиль '{pid}': {err}")
     # тот же lock, что у реестра: оба стора живут в одном кеше, писатель один
     with _registry_lock():
         prov = load_providers()
@@ -261,14 +264,21 @@ def _env_default_provider(kind: str) -> dict:
     }
 
 
-def _provider_shape_ok(p) -> bool:
-    """Сохранённый профиль — объект с полями транспорта: id/type/url, строки id/url."""
-    return (
-        isinstance(p, dict)
-        and isinstance(p.get("id"), str)
-        and isinstance(p.get("url"), str)
-        and "type" in p
-    )
+def _profile_field_error(p) -> str | None:
+    """Деталь первой проблемы в профиле или None, если профиль валиден.
+    Строго: id/type/url/model/api_key_env — строки, type ∈ {embed,rerank},
+    timeout — число > 0 (bool — не число, проверяется первым)."""
+    if not isinstance(p, dict):
+        return "ожидается объект"
+    for f in ("id", "type", "url", "model", "api_key_env"):
+        if not isinstance(p.get(f), str):
+            return f"поле '{f}' должно быть строкой"
+    if p["type"] not in ("embed", "rerank"):
+        return f"поле 'type' должно быть embed или rerank"
+    t = p.get("timeout")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0:
+        return f"поле 'timeout' должно быть числом > 0"
+    return None
 
 
 def _stored_default_provider(kind: str) -> dict | None:
@@ -282,8 +292,10 @@ def _stored_default_provider(kind: str) -> dict | None:
         ]
     except (OSError, ValueError, KeyError, TypeError):
         return None
+    if _profile_field_error(p) is not None:
+        return None  # битые поля → env-fallback, без записи в файл
     # у rerank пустой url — не битость, а «выключен»: отдаём, решит provider_for
-    return p if _provider_shape_ok(p) and p["type"] == kind else None
+    return p if p["type"] == kind else None
 
 
 def provider_for(cfg: dict, kind: str) -> dict | None:
@@ -303,10 +315,9 @@ def provider_for(cfg: dict, kind: str) -> dict | None:
                 f"{', '.join(sorted(prov)) or '(нет)'}"
             )
         p = prov[sel]
-        if not _provider_shape_ok(p):
-            raise RuntimeError(
-                f"профиль '{sel}' в providers.json битый: нужны id, type, url"
-            )
+        err = _profile_field_error(p)
+        if err is not None:
+            raise RuntimeError(f"профиль '{sel}' в providers.json битый: {err}")
         if p["type"] != kind:
             raise RuntimeError(
                 f"профиль '{sel}' имеет тип '{p['type']}', а нужен '{kind}'"

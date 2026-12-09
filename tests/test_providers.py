@@ -393,6 +393,15 @@ def test_db_path_accepts_resolved_profile(tmp_path, monkeypatch, project):
         '{"local-embed": 42}',
         '{"local-embed": {"type": "embed"}}',  # нет id/url
         '{"local-embed": {"id": 1, "type": "embed", "url": "u"}}',  # id не строка
+        # валидный id/type/url, но битый тип другого поля:
+        '{"local-embed": {"id": "x", "type": "embed", "url": "u", "model": "",'
+        ' "api_key_env": ["KEY"], "timeout": 120}}',  # api_key_env — список
+        '{"local-embed": {"id": "x", "type": "embed", "url": "u", "model": 123,'
+        ' "api_key_env": "", "timeout": 120}}',  # model — число
+        '{"local-embed": {"id": "x", "type": "embed", "url": 42, "model": "",'
+        ' "api_key_env": "", "timeout": 120}}',  # url — число
+        '{"local-embed": {"id": "x", "type": "embed", "url": "u", "model": "",'
+        ' "api_key_env": "", "timeout": true}}',  # timeout — bool, а не число
     ],
 )
 def test_malformed_stored_default_falls_back_to_env(tmp_path, monkeypatch, bad):
@@ -405,6 +414,34 @@ def test_malformed_stored_default_falls_back_to_env(tmp_path, monkeypatch, bad):
     assert ps.provider_for(cfg, "embed")["url"] == ps.EMBED_URL
     assert ps.provider_for(cfg, "rerank")["url"] == ps.RERANK_URL
     assert ps.providers_path().read_text(encoding="utf-8") == bad  # не перезаписан
+
+
+def test_explicit_malformed_profile_raises_naming_field(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    prov = ps.load_providers()
+    prov["bad"] = {
+        "id": "bad",
+        "type": "embed",
+        "url": "https://api.example/v1/embeddings",
+        "model": "",
+        "api_key_env": ["KEY"],  # список вместо строки
+        "timeout": 120,
+    }
+    ps.save_providers(prov)
+    cfg = {"id": "p", "root": "/tmp", "models": {"embed": "bad"}}
+    # явная ссылка на битый профиль — RuntimeError с именем поля, не тихий fallback
+    with pytest.raises(RuntimeError, match="api_key_env"):
+        ps.provider_for(cfg, "embed")
+
+
+def test_add_provider_rejects_wrong_field_types(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    with pytest.raises(SystemExit, match="timeout"):
+        ps.add_provider("t", "embed", "http://127.0.0.1:9/v", timeout=True)
+    with pytest.raises(SystemExit, match="model"):
+        ps.add_provider("m", "embed", "http://127.0.0.1:9/v", model=123)
+    prov = ps.load_providers()
+    assert "t" not in prov and "m" not in prov  # битый профиль не сохранён
 
 
 def test_model_cache_concurrent_pairs_stay_consistent(tmp_path, monkeypatch):
