@@ -1,3 +1,4 @@
+import os
 import shutil
 
 import pytest
@@ -80,8 +81,36 @@ def test_recall_ambiguous_cwd_lists_all_ids(project, tmp_path, monkeypatch):
 def test_recall_relative_home_dead_cwd(project, tmp_path, monkeypatch):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", "rel-home")  # относительный кеш
     monkeypatch.chdir(tmp_path)
+    mcp_server._resolve_home_env()  # нормализация «на импорте», пока cwd жив
     ps.save_registry({"alpha": project})
     monkeypatch.chdir(project["root"])
     shutil.rmtree(project["root"])
     out = mcp_server.recall("текст")
     assert "Не удалось определить проект" in out
+    assert "alpha" in out  # зарегистрированные id выживают после удаления cwd
+
+
+def test_relative_home_unresolvable_at_import_no_crash(project, monkeypatch):
+    monkeypatch.chdir(project["root"])
+    shutil.rmtree(project["root"])  # импорт с мёртвым cwd
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", "rel-home")  # реально не разрешим
+    mcp_server._resolve_home_env()  # не должен упасть
+    assert os.environ["PROJECT_SEARCH_HOME"] == "rel-home"  # оставлен как есть
+    out = mcp_server.recall("текст")
+    assert "Не удалось определить проект" in out
+
+
+def test_recall_ambiguous_id_containing_access_word_lists_all(
+    project, tmp_path, monkeypatch
+):
+    # id со словом «Доступны» не должен подавлять дописку полного списка
+    dup1 = {**project, "id": "Доступны"}
+    dup2 = {**project, "id": "delta"}
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    gamma = ps.default_config("gamma", str(other_root), ["text"])
+    ps.save_registry({"Доступны": dup1, "delta": dup2, "gamma": gamma})
+    monkeypatch.chdir(project["root"])
+    out = mcp_server.recall("текст")
+    assert "Неоднозначный" in out
+    assert "delta" in out and "gamma" in out  # совпавшие + полный список

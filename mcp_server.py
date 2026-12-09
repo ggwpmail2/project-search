@@ -7,9 +7,20 @@ import project_search as ps
 
 # Резолвим относительный кеш один раз на старте, пока cwd жив: позже os.getcwd()
 # падает (cwd удалён), а load_registry должен читаться по абсолютному пути.
-_home = os.environ.get("PROJECT_SEARCH_HOME")
-if _home:
-    os.environ["PROJECT_SEARCH_HOME"] = os.path.realpath(_home)
+def _resolve_home_env():
+    home = os.environ.get("PROJECT_SEARCH_HOME")
+    if not home:
+        return
+    try:
+        # abspath, а не realpath: не трогает ФС (нет stat/readlink, путь может не существовать)
+        os.environ["PROJECT_SEARCH_HOME"] = os.path.abspath(home)
+    except (
+        OSError
+    ):  # cwd уже удалён — импорт не роняем, fallback в _resolve назовёт что сможет
+        pass
+
+
+_resolve_home_env()
 
 
 def _resolve(project):
@@ -30,9 +41,10 @@ def _resolve(project):
         msg = str(e)
         if not msg:
             return f"Укажи project. Доступны: {', '.join(sorted(reg)) or '—'}."
-        # неоднозначный проект: сохраняем объяснение (совпавшие id) и дописываем полный список
-        if "Доступны" not in msg:
-            msg += f" Доступны: {', '.join(sorted(reg)) or '—'}."
+        # неоднозначный проект: сохраняем объяснение движка (совпавшие id) и всегда
+        # дописываем полный список; подстроку «Доступны» не проверяем — id проекта может её содержать
+        if msg.startswith("Неоднозначный проект"):
+            return f"{msg}. Доступны: {', '.join(sorted(reg)) or '—'}."
         return msg
     except FileNotFoundError:  # cwd удалён после запуска сервера — os.getcwd() падает
         return f"Не удалось определить проект по текущей папке. Доступны: {', '.join(sorted(reg)) or '—'}."
