@@ -1,4 +1,5 @@
 import os, json
+import shutil
 import subprocess
 
 import pytest
@@ -60,8 +61,24 @@ def test_add_project_sections_in_kinds_order(tmp_path, monkeypatch):
     assert list(cfg) == ["id", "root", "code", "wiki"]
 
 
+def test_add_project_reorders_supplied_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    cfg = ps.add_project(
+        "p", str(tmp_path), ["code"], config={"wiki": {}, "text": {}, "code": {}}
+    )
+    assert list(cfg) == ["id", "root", "code", "text", "wiki"]
+
+
+def test_add_project_unknown_kind_rejected(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    with pytest.raises(SystemExit) as ei:
+        ps.add_project("p", str(tmp_path), ["wki"])
+    assert "wiki" in str(ei.value)  # сообщение перечисляет допустимые виды
+    assert ps.load_registry() == {}  # бросок до записи реестра
+
+
 def test_git_listing_handles_nonascii_names(tmp_path):
-    if subprocess.run(["git", "--version"], capture_output=True).returncode:
+    if not shutil.which("git"):
         pytest.skip("git недоступен")
     subprocess.run(["git", "init", "-q", "."], cwd=tmp_path, check=True)
     (tmp_path / "résumé.md").write_text("x", encoding="utf-8")

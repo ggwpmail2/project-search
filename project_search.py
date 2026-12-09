@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
 
 KINDS = ("code", "text", "wiki")
@@ -60,9 +61,17 @@ def load_registry() -> dict[str, dict]:
 
 def save_registry(reg: dict[str, dict]) -> None:
     f = cache_dir() / "registry.json"
-    tmp = f.parent / (f.name + ".tmp")
-    tmp.write_text(json.dumps(reg, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, f)  # атомарно: прерванная запись не оставляет битый registry.json
+    # уникальный tmp в той же папке: конкурентные сохранения не делят один путь
+    fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=f.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
+            h.write(json.dumps(reg, ensure_ascii=False, indent=1))
+        os.replace(
+            tmp, f
+        )  # атомарно: прерванная запись не оставляет битый registry.json
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def default_config(pid: str, root: str, kinds: list[str]) -> dict:
@@ -79,11 +88,24 @@ def default_config(pid: str, root: str, kinds: list[str]) -> dict:
 def add_project(
     pid: str, root: str, kinds: list[str], config: dict | None = None
 ) -> dict:
+    unknown = [k for k in kinds if k not in KINDS]
+    if unknown:
+        raise SystemExit(
+            f"Неизвестные виды: {', '.join(unknown)}. Допустимы: {', '.join(KINDS)}"
+        )
     pid = pid or os.path.basename(os.path.realpath(root))
-    kinds = [k for k in KINDS if k in kinds]  # секции всегда в порядке KINDS
-    cfg = config if config is not None else default_config(pid, root, kinds)
+    cfg = (
+        config
+        if config is not None
+        else default_config(pid, root, [k for k in KINDS if k in kinds])
+    )
     cfg["id"] = pid
     cfg["root"] = os.path.realpath(root)
+    # секции всегда в порядке KINDS, даже если config пришёл извне
+    cfg = {
+        **{k: v for k, v in cfg.items() if k not in KINDS},
+        **{k: cfg[k] for k in KINDS if k in cfg},
+    }
     with _registry_lock():
         reg = load_registry()
         reg[pid] = cfg
@@ -140,7 +162,7 @@ def _git_candidates(root: str) -> list[str] | None:
         )
     except (OSError, subprocess.CalledProcessError):  # OSError: git не установлен
         return None
-    if not top.stdout.strip() or os.path.realpath(top.stdout.strip()) != root:
+    if not top.stdout.rstrip("\n") or os.path.realpath(top.stdout.rstrip("\n")) != root:
         return None
     names = out.stdout.decode("utf-8", "surrogateescape").split("\0")
     # -z: пути без кавычек; дедупликация на случай повтора (трекается + пересоздан)
