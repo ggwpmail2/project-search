@@ -62,7 +62,7 @@ EMBED_URL = os.environ.get(
 )
 EMBED_DOWN = (
     f"Сервер эмбеддингов не отвечает "
-    f"(PROJECT_SEARCH_EMBED_URL={_redact_url(EMBED_URL)}). "
+    f"(PROJECT_SEARCH_EMBED_URL={_public_provider_url(EMBED_URL)}). "
     "Запусти сервер эмбеддингов и повтори."
 )
 BATCH = 16
@@ -877,7 +877,7 @@ def _embed_down(profile) -> str:
         return EMBED_DOWN
     return (
         f"Сервер эмбеддингов не отвечает (профиль {profile['id']}, "
-        f"{_redact_url(profile['url'])}). "
+        f"{_public_provider_url(profile['url'])}). "
         "Запусти сервер эмбеддингов и повтори."
     )
 

@@ -288,6 +288,19 @@ def test_search_follows_legacy_db_pointer(api, project):
     assert status == 200 and result["hits"][0]["path"] == "a.md"
 
 
+def test_project_status_redacts_provider_query_on_failed_model_lookup(api, monkeypatch):
+    ps.add_provider(
+        "bad", "embed", "http://127.0.0.1:1/v1/embeddings?token=private-url-token"
+    )
+    ps.set_project_models("p", embed="bad")
+    monkeypatch.setattr(ps, "model_id", ps._probe_model)
+    status, data = api("/api/projects")
+    assert status == 200
+    error = data["projects"][0]["error"]
+    assert "http://127.0.0.1:1/v1/embeddings" in error
+    assert "private-url-token" not in error
+
+
 def test_search_preview_shows_only_data_for_the_current_search(
     api, project, monkeypatch
 ):
