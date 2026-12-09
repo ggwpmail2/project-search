@@ -43,8 +43,8 @@ MCP-сервера** (`os.getcwd()`), а не по папке клиента. К
 возвращается список доступных id.
 
 В конфигурациях путь к репозиторию должен быть **абсолютным** — `~` в массивах
-команд JSON не раскрывается. Пример пути:
-`/home/<you>/dev/ai/textsearch/project-search`.
+команд JSON не раскрывается. В примерах ниже подставь свой путь вместо
+`/home/you/dev/ai/textsearch/project-search`.
 
 **OpenCode** — `opencode.json`, формат V2 (серверы под `mcp.servers`,
 подключаются сами; поле `enabled` не используется, `disabled: true` — отключить):
@@ -60,9 +60,9 @@ MCP-сервера** (`os.getcwd()`), а не по папке клиента. К
           "uv",
           "run",
           "--project",
-          "/home/<you>/dev/ai/textsearch/project-search",
+          "/home/you/dev/ai/textsearch/project-search",
           "python",
-          "/home/<you>/dev/ai/textsearch/project-search/mcp_server.py"
+          "/home/you/dev/ai/textsearch/project-search/mcp_server.py"
         ]
       }
     }
@@ -73,10 +73,11 @@ MCP-сервера** (`os.getcwd()`), а не по папке клиента. К
 В legacy-формате V1 сервер лежал прямо под `mcp` и допускал `enabled` (см.
 Migrate from V1 в доках OpenCode).
 
-**Claude Code** — в shell, путь через переменную в кавычках:
+**Claude Code** — в shell, путь через переменную (кавычки обязательны, `<you>`
+в shell — редирект, поэтому берём `$HOME`):
 
 ```bash
-REPO=/home/<you>/dev/ai/textsearch/project-search
+REPO="$HOME/dev/ai/textsearch/project-search"
 claude mcp add project-search -- uv run --project "$REPO" python "$REPO/mcp_server.py"
 ```
 
@@ -91,9 +92,9 @@ claude mcp add project-search -- uv run --project "$REPO" python "$REPO/mcp_serv
       "args": [
         "run",
         "--project",
-        "/home/<you>/dev/ai/textsearch/project-search",
+        "/home/you/dev/ai/textsearch/project-search",
         "python",
-        "/home/<you>/dev/ai/textsearch/project-search/mcp_server.py"
+        "/home/you/dev/ai/textsearch/project-search/mcp_server.py"
       ]
     }
   }
