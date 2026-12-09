@@ -3,6 +3,8 @@
 import argparse
 import contextlib
 import hashlib
+import http.client
+import ipaddress
 import json
 import math
 import os
@@ -26,26 +28,33 @@ import numpy as np
 KINDS = ("code", "text", "wiki")
 
 
+def _has_query_secret(query: str) -> bool:
+    return any(
+        name.casefold()
+        in {"key", "api_key", "token", "access_token", "sig", "signature"}
+        for name, _ in urllib.parse.parse_qsl(
+            query.replace(";", "&"), keep_blank_values=True
+        )
+    )
+
+
 def _redact_url(url: str) -> str:
-    """URL без userinfo: пересобираем scheme://hostname[:port]/path — userinfo
-    отбрасывается безусловно (пароль с @, битые формы). Ошибка парсинга, битый
-    порт или отсутствие authority → плейсхолдер; не-URL без «@» (маркер «0»)
-    возвращается как есть — кредов в нём нет."""
+    """URL для вывода без userinfo и параметров с ключами."""
+    if url in ("", "0"):
+        return url
     try:
         parts = urllib.parse.urlsplit(url)
-        if not parts.scheme:
-            return "<некорректный url>" if "@" in url else url
         host = parts.hostname
         port = parts.port  # битый/вне диапазона → ValueError
-        if not host:
+        if parts.scheme not in ("http", "https") or not host:
             return "<некорректный url>"
         if ":" in host:  # IPv6: hostname без скобок — обратно в скобки
             host = f"[{host}]"
         netloc = host if port is None else f"{host}:{port}"
         out = f"{parts.scheme}://{netloc}{parts.path}"
-        if parts.query:
+        if parts.query and not _has_query_secret(parts.query):
             out += f"?{parts.query}"
-        if parts.fragment:
+        if parts.fragment and not _has_query_secret(parts.fragment):
             out += f"#{parts.fragment}"
         return out
     except ValueError:
@@ -185,18 +194,28 @@ def providers_path() -> Path:
     return cache_dir() / "providers.json"
 
 
+def _read_providers(path: Path) -> dict:
+    try:
+        profiles = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, RecursionError):
+        raise RuntimeError("Некорректный providers.json") from None
+    if not isinstance(profiles, dict):
+        raise RuntimeError("Некорректный providers.json")
+    return profiles
+
+
 def load_providers(*, seed: bool = True) -> dict[str, dict]:
     """Профили из providers.json; при первом чтении сеет local-embed/local-rerank из env.
     Сид идёт под локом с повторной проверкой файла: конкурентный add не затирается."""
     f = providers_path()
     try:
-        return json.loads(f.read_text(encoding="utf-8"))
+        return _read_providers(f)
     except FileNotFoundError:
         if not seed:
             return {}
     with _registry_lock():
         if f.exists():  # конкурентное сохранение успело записать — не затирать defaults
-            return json.loads(f.read_text(encoding="utf-8"))
+            return _read_providers(f)
         prov = {
             "local-embed": {
                 "id": "local-embed",
@@ -220,6 +239,8 @@ def load_providers(*, seed: bool = True) -> dict[str, dict]:
                 "timeout": 10,
             },
         }
+        for profile in prov.values():
+            _validate_provider_url(profile)
         save_providers(prov)
         return prov
 
@@ -237,34 +258,54 @@ def save_providers(prov: dict[str, dict]) -> None:
         raise
 
 
+def _validate_provider_url(profile: dict) -> None:
+    url = profile["url"]
+    if profile.get("type") == "rerank" and url in ("", "0"):
+        return
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port
+        host = parts.hostname
+        valid = (
+            parts.scheme in ("http", "https")
+            and host
+            and "@" not in parts.netloc
+            and not re.search(r"[\s\\\x00-\x1f\x7f]", url)
+            and not _has_query_secret(parts.query)
+            and not _has_query_secret(parts.fragment)
+        )
+    except (ValueError, TypeError):
+        valid = False
+    if not valid:
+        raise RuntimeError(
+            "Некорректный URL провайдера: нужен http(s)://hostname "
+            "без ключей в URL; ключ задаётся через api_key_env"
+        )
+    if profile.get("api_key_env") and parts.scheme == "http" and host != "localhost":
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise RuntimeError("Для провайдера с ключом вне loopback требуется HTTPS")
+
+
+class ProviderConflict(SystemExit):
+    def __init__(self, message, projects=None):
+        super().__init__(message)
+        self.projects = projects
+
+
+class ProviderNotFound(SystemExit):
+    pass
+
+
 def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict:
     """Профиль в сторе. Секрет не принимается: только имя env-переменной api_key_env."""
-    if type not in ("embed", "rerank"):
-        raise SystemExit(
-            f"Неизвестный тип провайдера: {type}. Допустимы: embed, rerank"
-        )
     if not pid:
         raise SystemExit("Нужен id провайдера")
     if not url:
         raise SystemExit("Нужен url провайдера")
-    try:
-        parts = urllib.parse.urlsplit(url)
-        parts.port  # битый порт (host:99999, user:pass без @) → отказ ниже
-        # «0» — маркер «выключен» у реранкера (семантика provider_for), не URL
-        ok = (url == "0" and type == "rerank") or (
-            parts.scheme in ("http", "https") and bool(parts.hostname)
-        )
-        has_userinfo = "@" in parts.netloc or (
-            not parts.netloc and "@" in url  # битая схема: https:/user:pass@host/...
-        )
-    except ValueError:  # битые скобки/порт и т.п. — тоже отказ
-        ok, has_userinfo = False, True
-    if not ok or has_userinfo:
-        # сам url в ошибку не включаем: он и есть небезопасная часть
-        raise SystemExit(
-            f"Некорректный URL профиля '{pid}': нужен http(s)://hostname "
-            "без кредов в userinfo; ключ задаётся через api_key_env"
-        )
     p = {
         "id": pid,
         "type": type,
@@ -275,10 +316,16 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
     }
     err = _profile_field_error(p)
     if err is not None:
-        raise SystemExit(f"Некорректный профиль '{pid}': {err}")
+        raise SystemExit(f"Некорректный профиль: {err}")
+    try:
+        _validate_provider_url(p)
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
     # тот же lock, что у реестра: оба стора живут в одном кеше, писатель один
     with _registry_lock():
         prov = load_providers()
+        if _provider_key(prov, pid) is not None:
+            raise ProviderConflict("профиль существует")
         prov[pid] = p
         save_providers(prov)
     return p
@@ -287,12 +334,17 @@ def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict
 def remove_provider(pid) -> None:
     with _registry_lock():
         prov = load_providers()
-        if pid not in prov:
-            raise SystemExit(
+        key = _provider_key(prov, pid)
+        if key is None:
+            raise ProviderNotFound(
                 f"Провайдер '{pid}' не найден. Доступны: "
                 f"{', '.join(sorted(prov)) or '(нет)'}"
             )
-        del prov[pid]
+        if projects := _projects_using(key, load_registry(), prov):
+            raise ProviderConflict(
+                f"Провайдер используется проектами: {', '.join(projects)}", projects
+            )
+        del prov[key]
         save_providers(prov)
 
 
@@ -334,7 +386,12 @@ def _profile_field_error(p) -> str | None:
     if p["type"] not in ("embed", "rerank"):
         return f"поле 'type' должно быть embed или rerank"
     t = p.get("timeout")
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or t <= 0:
+    if (
+        isinstance(t, bool)
+        or not isinstance(t, (int, float))
+        or t <= 0
+        or (isinstance(t, float) and not math.isfinite(t))
+    ):
         return f"поле 'timeout' должно быть числом > 0"
     return None
 
@@ -461,38 +518,55 @@ def resolve_project(
 
 
 def set_project_models(
-    pid, embed: str | None = None, rerank: str | None = None
+    pid, embed: str | None = None, rerank: str | None = None, *, progress=None
 ) -> dict:
-    """Назначение профилей проекту: read-validate-merge-save под одним локом
-    реестра — параллельная правка другого поля не теряется. rerank «»/'0' — выкл,
-    embed «» — дефолт вида, None — не трогать. Ошибки — RuntimeError: SystemExit
-    остаётся только на границе CLI (Task 3 вызывает этот helper напрямую);
-    реестр при ошибке валидации не меняется."""
+    """Назначает профили; для нового embed при наличии индекса сначала строит новый."""
+    if embed == "":
+        embed = "local-embed"
     changes = {k: v for k, v in (("embed", embed), ("rerank", rerank)) if v is not None}
     with _registry_lock():
         try:
             cfg = resolve_project(pid)
         except SystemExit as e:
             raise RuntimeError(str(e)) from e
-        models = {**(cfg.get("models") or {}), **changes}
-        for kind in changes:
-            resolved = provider_for(
-                {**cfg, "models": models}, kind
-            )  # id/тип/битость → RuntimeError
-            if kind == "embed" and not changes[kind]:
-                # '' резолвится в дефолт вида: публикуем id, а не пустую строку
-                changes[kind] = models["embed"] = resolved["id"]
-        reg = load_registry()
-        entry = reg[cfg["id"]]
-        old_embed = (entry.get("models") or {}).get("embed")
-        entry["models"] = {**(entry.get("models") or {}), **changes}  # merge, не замена
-        if "embed" in changes and changes["embed"] != old_embed:
-            # указатель строился под прежний профиль — без reindex он вёл бы
-            # поиск на чужие векторы; снимаем, путь снова считается по профилю
-            entry.pop("db", None)
-            entry.pop("db_model", None)
-        save_registry(reg)
-        return entry
+        target = {**cfg, "models": {**(cfg.get("models") or {}), **changes}}
+        if rerank is not None:
+            provider_for(target, "rerank")
+        ep = provider_for(target, "embed") if embed is not None else None
+        switched = embed is not None and embed != _assigned_profile(cfg, "embed")
+        if not (switched and _has_index(cfg)):
+            reg = load_registry()
+            entry = reg[cfg["id"]]
+            entry["models"] = {**(entry.get("models") or {}), **changes}
+            if switched:
+                entry.pop("db", None)
+                entry.pop("db_model", None)
+            save_registry(reg)
+            return entry
+    return _build_and_switch(cfg, ep, changes, progress)
+
+
+def _has_index(cfg: dict) -> bool:
+    if cfg.get("db") and Path(cfg["db"]).is_file():
+        return True
+    # Только обычные БД; уникальные файлы незавершённых сборок не считаются.
+    if any(
+        p.is_file()
+        for p in cache_dir().glob(f"{_project_index_prefix(cfg)}-????????????.db")
+    ):
+        return True
+    # Старые БД без указателя не хранят id проекта. При общем корне выбираем
+    # безопасную сборку; для проверки не нужен доступ к прежнему провайдеру.
+    for path in cache_dir().glob("????????????.db"):
+        with contextlib.suppress(sqlite3.Error):
+            db = db_for({"_db_override": str(path)}, readonly=True)
+            if db is not None:
+                with contextlib.closing(db):
+                    if db.execute("select v from meta where k='root'").fetchone() == (
+                        cfg["root"],
+                    ):
+                        return True
+    return False
 
 
 def _fresh_db_path(cfg: dict, profile: dict) -> Path:
@@ -520,25 +594,16 @@ def _registry_selects(pid: str, built: Path) -> bool:
 
 
 def reindex_project(
-    pid, embed: str | None = None, progress: dict | None = None, log=lambda *a: None
+    pid,
+    embed: str | None = None,
+    progress: dict | None = None,
+    log=lambda *a: None,
+    *,
+    snapshot: dict | None = None,
 ) -> dict:
-    """Смена профиля эмбеддингов через УКАЗАТЕЛЬ на индекс: цель резолвится ОДИН
-    раз, update строит в уникальный новый файл <key>.<uuid>.db (cfg с
-    _db_override) — активная БД не переименовывается и не трогается, активный
-    провайдер может быть недоступен, параллельные reindex не мешают друг другу.
-    При успехе в реестр пишется models.embed = id цели, cfg["db"] = построенный
-    путь (абсолютный) и cfg["db_model"] = model_id сборки (указатель годится,
-    пока эндпоинт отдаёт ту же модель): переключение без rename, WAL/старые
-    файлы не задеты. При ошибке ДО фиксации реестра построенный файл удаляется
-    целиком (после — остаётся: реестр на него указывает), реестр и активный
-    индекс не меняются; старые индексы не удаляются никогда. embed=None —
-    пересборка активного (указанного) индекса без переключения (как index).
-    Идентичность профиля (id,type,url,model,api_key_env,timeout) и realpath(root)
-    сверяются до публикации. EmbedDown — наружу (main → rc 1); прочие ошибки —
-    RuntimeError (SystemExit только в CLI). progress при успехе обогащается
-    changed/gone/chunks (CLI)."""
+    """Без embed обновляет активный индекс; с embed собирает и переключает указатель."""
     try:
-        cfg = resolve_project(pid)
+        cfg = snapshot if snapshot is not None else resolve_project(pid)
     except SystemExit as e:
         raise RuntimeError(str(e)) from e
     if embed is None:
@@ -547,10 +612,17 @@ def reindex_project(
             progress.update(changed=changed, gone=gone, chunks=chunks)
         return cfg
 
-    target = {**cfg, "models": {**cfg.get("models", {}), "embed": embed}}
-    ep = provider_for(target, "embed")  # резолв один раз: объект уходит в update
-    built = _fresh_db_path(target, ep)  # свой новый файл на вызов
+    changes = {"embed": embed or "local-embed"}
+    target = {**cfg, "models": {**(cfg.get("models") or {}), **changes}}
+    return _build_and_switch(cfg, provider_for(target, "embed"), changes, progress, log)
+
+
+def _build_and_switch(cfg, profile, assignments, progress=None, log=lambda *a: None):
+    """Строит отдельную БД и публикует её, если снимок проекта ещё актуален."""
     captured_root = os.path.realpath(cfg["root"])
+    ep = _pin_embed(profile)
+    target = {**cfg, "models": {**(cfg.get("models") or {}), **assignments}}
+    built = _fresh_db_path(target, ep)
     published = (
         False  # после фиксации реестра файл удалять нельзя: на него уже указывают
     )
@@ -558,16 +630,11 @@ def reindex_project(
         changed, gone, chunks = update(
             {**target, "_db_override": str(built)}, progress, log, profile=ep
         )
-        # тот же per-index lock, что у update, по активному индексу (указатель
-        # или вычисленный путь); реестр — вторым и коротким (циклов локов нет)
+        # Per-index lock перед registry lock — порядок тот же, что у писателей.
         with _index_lock(target, ep):
             with _registry_lock():
-                prov = load_providers()
-                cur = prov.get(embed if embed else ep["id"])
-                if cur is None or any(
-                    cur.get(k) != ep.get(k)
-                    for k in ("id", "type", "url", "model", "api_key_env", "timeout")
-                ):
+                current = load_providers().get(assignments["embed"])
+                if current != profile or _profile_field_error(current) is not None:
                     raise RuntimeError("профиль изменился во время сборки; повторите")
                 reg = load_registry()
                 entry = reg.get(cfg["id"])
@@ -577,16 +644,21 @@ def reindex_project(
                     raise RuntimeError(
                         "корень проекта изменился во время сборки; повторите"
                     )
+                if (entry.get("models") or {}).get("embed") != (
+                    cfg.get("models") or {}
+                ).get("embed") or any(
+                    entry.get(k) != cfg.get(k) for k in ("db", "db_model", *KINDS)
+                ):
+                    raise RuntimeError(
+                        "настройки индекса изменились во время сборки; повторите"
+                    )
+                models = {**(entry.get("models") or {}), **assignments}
+                if "rerank" in assignments:
+                    provider_for({**entry, "models": models}, "rerank")
                 try:
-                    # '' → id резолвленного профиля, не пустая строка
-                    entry["models"] = {
-                        **(entry.get("models") or {}),
-                        "embed": embed if embed else ep["id"],
-                    }
-                    entry["db"] = str(built)  # абсолютный путь: смена указателя
-                    # модель, под которой собран индекс: пока она та же — указатель
-                    # годится, смена модели на профиле вернёт вычисленный путь
-                    entry["db_model"] = model_id(ep)
+                    entry["models"] = models
+                    entry["db"] = str(built)
+                    entry["db_model"] = ep["model"]
                     save_registry(reg)
                     published = True  # реестр зафиксирован: прерывание ниже не удаляет
                 except OSError as e:  # диск/права — строка, а не traceback
@@ -877,6 +949,29 @@ class EmbedDown(Exception):
     pass
 
 
+class _NoProviderRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class _ProviderProxy(urllib.request.ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        # Bearer по HTTP допустим только напрямую на loopback.
+        if req.type == "http" and req.has_header("Authorization"):
+            return None
+        return super().proxy_open(req, proxy, type)
+
+
+_provider_open = urllib.request.build_opener(_NoProviderRedirect, _ProviderProxy).open
+
+
+def _provider_headers(profile: dict) -> dict:
+    _validate_provider_url(profile)
+    if secret := provider_secret(profile):
+        return {"Authorization": f"Bearer {secret}"}
+    return {}
+
+
 def _embed_down(profile) -> str:
     if profile is None:
         return EMBED_DOWN
@@ -888,39 +983,53 @@ def _embed_down(profile) -> str:
 
 
 def embed(texts, profile=None, *, shrink=3):
-    url = profile["url"] if profile else EMBED_URL
-    timeout = (profile.get("timeout") or 120) if profile else 120
+    profile = profile if profile is not None else _env_default_provider("embed")
     body = {"input": texts}
-    if profile and profile.get("model"):
+    if profile.get("model"):
         body["model"] = profile["model"]
-    headers = {"content-type": "application/json"}
-    if profile and (secret := provider_secret(profile)):
-        headers["Authorization"] = f"Bearer {secret}"
-    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
+    headers = {"content-type": "application/json", **_provider_headers(profile)}
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = json.load(r)["data"]
+        req = urllib.request.Request(profile["url"], json.dumps(body).encode(), headers)
+        with _provider_open(req, timeout=profile.get("timeout") or 120) as r:
+            response = json.load(r)
     except urllib.error.HTTPError as e:
         # тело ответа — только для детекта «too large»: оно может эхо-нуть Authorization;
         # в ошибку — только HTTP-статус (ни URL — он может содержать креды, ни тело)
-        msg = e.read().decode("utf-8", "replace")
-        if "too large" in msg and shrink:
+        retry = False
+        with e, contextlib.suppress(OSError, http.client.HTTPException):
+            retry = e.code >= 400 and shrink and b"too large" in e.read(65536)
+        if retry:
             return embed(
                 [t[: len(t) * 2 // 3] for t in texts], profile, shrink=shrink - 1
             )
-        raise RuntimeError(f"сервер эмбеддингов вернул HTTP {e.code}") from e
-    except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-        raise EmbedDown(_embed_down(profile)) from e
+        raise RuntimeError(f"сервер эмбеддингов вернул HTTP {e.code}") from None
+    except (OSError, http.client.HTTPException):
+        raise EmbedDown(_embed_down(profile)) from None
+    except (ValueError, RecursionError, OverflowError):
+        raise RuntimeError("сервер эмбеддингов вернул некорректный ответ") from None
+    if not isinstance(response, dict):
+        raise RuntimeError("сервер эмбеддингов вернул некорректный ответ")
+    if "model" in body and response.get("model", body["model"]) != body["model"]:
+        raise RuntimeError("сервер эмбеддингов вернул другую модель")
     # ответ должен содержать ровно один вектор на вход с индексами 0..n-1:
     # иначе zip() ниже молча теряет чанки, а сохранённый mtime пропустит файл в следующий раз
-    if sorted(d.get("index", -1) for d in data) != list(range(len(texts))):
-        raise RuntimeError(
-            f"сервер эмбеддингов вернул {len(data)} векторов на {len(texts)} входов"
-        )
-    v = np.array(
-        [d["embedding"] for d in sorted(data, key=lambda d: d["index"])],
-        dtype=np.float32,
-    )
+    try:
+        data = response["data"]
+        if not isinstance(data, list) or any(
+            not isinstance(d, dict) or type(d.get("index")) is not int for d in data
+        ):
+            raise TypeError
+        ordered = sorted(data, key=lambda d: d["index"])
+        if [d["index"] for d in ordered] != list(range(len(texts))):
+            raise RuntimeError(
+                f"сервер эмбеддингов вернул {len(data)} векторов на {len(texts)} входов"
+            )
+        with np.errstate(over="ignore", invalid="ignore"):
+            v = np.array([d["embedding"] for d in ordered], dtype=np.float32)
+        if v.ndim != 2:
+            raise TypeError
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        raise RuntimeError("сервер эмбеддингов вернул некорректный ответ") from None
     # переполнение нормы (inf) ловим проверкой ниже; предупреждение numpy гасим errstate
     with np.errstate(over="ignore", invalid="ignore"):
         norms = np.linalg.norm(v, axis=1)
@@ -939,57 +1048,31 @@ def embed(texts, profile=None, *, shrink=3):
     return out
 
 
-_model = None  # кэш одной парой (model, идентичность) — одно присваивание = атомарно;
-# тесты сбрасывают через ps._model = None
-
-
 def model_id(profile=None):
-    """id модели: явная model профиля — без сети; иначе GET /models у url.
-    Кэш — одна пара (model, идентичность профиля id+url+api_key_env): публикация
-    и чтение атомарны, чужая модель не может спариться с чужой проверкой ключа."""
-    global _model
-    if profile and profile.get("model"):
-        return profile["model"]
-    base = profile["url"] if profile else EMBED_URL
-    url = base.rsplit("/embeddings", 1)[0] + "/models"
-    key = (
-        (profile or {}).get("id", ""),
-        url,
-        (profile or {}).get("api_key_env", ""),
-    )
-    cached = _model  # одно чтение пары: проверка ключа и модель — от одного профиля
-    if cached is not None and cached[1] == key:
-        return cached[0]
-    headers = {}
-    if profile and (secret := provider_secret(profile)):
-        headers["Authorization"] = f"Bearer {secret}"
-    try:
-        with urllib.request.urlopen(
-            urllib.request.Request(url, headers=headers), timeout=5
-        ) as r:
-            mid = json.load(r)["data"][0]["id"]
-    except Exception as e:
-        raise EmbedDown(_embed_down(profile)) from e
-    _model = (mid, key)  # публикация пары одним присваиванием
-    return mid  # своё значение, а не перечитанный (возможно, чужой) кэш
+    """Модель профиля или свежий GET /models для этой операции."""
+    profile = profile if profile is not None else _env_default_provider("embed")
+    return profile.get("model") or _probe_model(profile)
+
+
+def _pin_embed(profile: dict) -> dict:
+    if profile["model"]:
+        return profile
+    return {**profile, "model": model_id(profile)}
 
 
 def embed_prefix(kind: str) -> str:
     return "task: code retrieval | " if kind == "code" else "task: search result | "
 
 
-def _index_key(cfg: dict, profile: dict) -> str:
-    """sha1-ключ индекса пары: realpath(root) + id профиля + её модель + id проекта."""
-    key = (
-        os.path.realpath(cfg["root"])
-        + "\0"
-        + profile["id"]
-        + "\0"
-        + model_id(profile)
-        + "\0"
-        + cfg["id"]
-    )
+def _project_index_prefix(cfg: dict) -> str:
+    key = os.path.realpath(cfg["root"]) + "\0" + cfg["id"]
     return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
+def _index_key(cfg: dict, profile: dict) -> str:
+    """Префикс проекта позволяет найти его индекс без запроса к старому провайдеру."""
+    key = profile["id"] + "\0" + _pin_embed(profile)["model"]
+    return f"{_project_index_prefix(cfg)}-{hashlib.sha1(key.encode()).hexdigest()[:12]}"
 
 
 def db_path(cfg: dict, profile: dict | None = None) -> Path:
@@ -1001,13 +1084,12 @@ def db_path(cfg: dict, profile: dict | None = None) -> Path:
         # внутренняя сборка reindex: путь очередного уникального файла, выше
         # указателя (db_for/_index_lock/progress_path идут через db_path)
         return Path(override)
-    ep = profile if profile is not None else provider_for(cfg, "embed")
-    if pointer := cfg.get("db"):
-        # указатель действует, только пока эндпоинт отдаёт ту же модель, что и
-        # при сборке (db_model): смена модели на том же профиле — иначе векторы
-        # разных моделей смешались бы. Старые указатели могли не записать db_model.
-        if "db_model" not in cfg or cfg["db_model"] == model_id(ep):
-            return Path(pointer)
+    pointer = cfg.get("db")
+    if pointer and "db_model" not in cfg:  # существующие указатели без метки модели
+        return Path(pointer)
+    ep = _pin_embed(profile if profile is not None else provider_for(cfg, "embed"))
+    if pointer and cfg["db_model"] == ep["model"]:
+        return Path(pointer)
     return cache_dir() / (_index_key(cfg, ep) + ".db")
 
 
@@ -1150,7 +1232,7 @@ def update(
     # иначе параллельная правка cfg["models"] смешала бы модель векторов и ключа.
     # profile — уже разрешённый вызывающим (staged reindex): не перечитываем стор,
     # чтобы сборка шла от пойманного в начале объекта, а не от изменившегося файла
-    ep = profile if profile is not None else provider_for(cfg, "embed")
+    ep = _pin_embed(profile if profile is not None else provider_for(cfg, "embed"))
     with _index_lock(
         cfg, ep
     ):  # сериализация: discovery → commit не переплетается с другим писателем
@@ -1253,38 +1335,38 @@ def update(
 # --- поиск: вектор + FTS, слияние видов, реранк, вывод (адаптировано из textsearch/codesearch) ---
 
 
-def rerank(query: str, docs: list[str], profile=None):
+def rerank(query: str, docs: list[str], profile=None, *, transfers=None):
     """Порядок индексов docs по релевантности или None (выключен/битый ответ — молча)."""
     if not docs:
         return None
-    if profile is None:
-        if not RERANK_URL or RERANK_URL == "0":
-            return None
-        url, timeout = RERANK_URL, 10
-    else:
-        url, timeout = profile["url"], profile.get("timeout") or 10
-    headers = {"content-type": "application/json"}
+    profile = profile if profile is not None else _env_default_provider("rerank")
+    url = profile["url"]
+    if url in ("", "0"):
+        return None
+    body = {"query": query, "documents": docs}
+    if model := profile.get("model"):
+        body["model"] = model
     try:
-        if profile and (secret := provider_secret(profile)):
-            headers["Authorization"] = f"Bearer {secret}"
-    except RuntimeError:
-        return None  # нет ключа — реранкер молча выключен, поиск не роняем
-    req = urllib.request.Request(
-        url,
-        json.dumps({"query": query, "documents": docs}).encode(),
-        headers,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        headers = {"content-type": "application/json", **_provider_headers(profile)}
+        req = urllib.request.Request(url, json.dumps(body).encode(), headers)
+        if transfers is not None:
+            transfers["rerank"] = {
+                "url": _public_provider_url(url),
+                "model": model or "",
+                "query": query,
+                "snippets": docs,
+            }
+        with _provider_open(req, timeout=profile.get("timeout") or 10) as r:
             results = json.load(r)["results"]
         scores = [x["relevance_score"] for x in results]
         order = [
             x["index"] for x in sorted(results, key=lambda x: -x["relevance_score"])
         ]
     except (
-        urllib.error.URLError,
-        ConnectionError,
-        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+        RuntimeError,
+        OverflowError,
         KeyError,
         TypeError,
         ValueError,
@@ -1309,9 +1391,12 @@ def rerank(query: str, docs: list[str], profile=None):
 class Index:
     """Поиск по одному проекту: своё соединение, кэш матрицы, фоновый refresh."""
 
-    def __init__(self, cfg: dict, readonly: bool = False):
+    def __init__(self, cfg: dict, readonly: bool = False, *, profile=None):
         self.cfg = cfg
-        self.db = db_for(cfg, readonly=readonly)
+        self.embed_profile = _pin_embed(
+            profile if profile is not None else provider_for(cfg, "embed")
+        )
+        self.db = db_for(cfg, readonly=readonly, profile=self.embed_profile)
         self.progress = {"done": 0, "total": 0}
         self.error = None
         self.lock = threading.Lock()
@@ -1336,8 +1421,8 @@ class Index:
         with self.lock:
             try:
                 self.error = None
-                update(self.cfg, self.progress)
-            except EmbedDown as e:
+                update(self.cfg, self.progress, profile=self.embed_profile)
+            except (EmbedDown, RuntimeError) as e:
                 self.error = str(e)
             finally:
                 self.progress["total"] = 0
@@ -1424,7 +1509,7 @@ class Index:
         if not rows:
             return notes, []
         prefix = embed_prefix(kind) if kind != "auto" else "task: search result | "
-        ep = provider_for(self.cfg, "embed")
+        ep = self.embed_profile
         embed_query = f"{prefix}query: {query}"
         if transfers is not None:
             transfers["embed"] = {
@@ -1452,14 +1537,7 @@ class Index:
             snippets = [
                 f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}" for i in top
             ]
-            new = rerank(query, snippets, rp)
-            if transfers is not None:
-                transfers["rerank"] = {
-                    "url": _public_provider_url(rp["url"]),
-                    "model": rp["model"],
-                    "query": query,
-                    "snippets": snippets,
-                }
+            new = rerank(query, snippets, rp, transfers=transfers)
             if new is not None:
                 ranked = [top[j] for j in new] + ranked[RERANK_N:]
         hits, per = [], {}
@@ -1510,6 +1588,7 @@ def stats(cfg: dict) -> dict:
         rp = provider_for(cfg, "rerank")
         s["models"]["rerank"] = rp["id"] if rp else None
         s["files"]["total"] = len(list_files(cfg))
+        ep = _pin_embed(ep)
         db = db_for(cfg, readonly=True, profile=ep)
         if db is None:
             return s  # индекса ещё нет — нули и db=None, файл не создаём
@@ -1623,9 +1702,7 @@ def _projects_using(pid: str, registry: dict, profiles: dict) -> list[str]:
 
 
 def _provider_status(pid: str, profile, projects: list[str]) -> dict:
-    if _profile_field_error(profile) is not None or (
-        isinstance(profile["timeout"], float) and not math.isfinite(profile["timeout"])
-    ):
+    if _profile_field_error(profile) is not None:
         return {
             "id": pid,
             "type": "",
@@ -1644,7 +1721,7 @@ def _provider_status(pid: str, profile, projects: list[str]) -> dict:
         row["error"] = "Отключён"
         return row
     try:
-        provider_secret(profile)
+        _provider_headers(profile)
     except RuntimeError as e:
         row["error"] = str(e)
         return row
@@ -1656,13 +1733,8 @@ def _provider_status(pid: str, profile, projects: list[str]) -> dict:
             is None
         ):
             raise RuntimeError("rerank ping")
-    except (Exception, SystemExit) as e:
-        cause = e.__cause__
-        row["error"] = (
-            f"HTTP {cause.code}"
-            if isinstance(cause, urllib.error.HTTPError)
-            else "Провайдер не отвечает или вернул некорректный ответ"
-        )
+    except (Exception, SystemExit):
+        row["error"] = "Провайдер не отвечает или вернул некорректный ответ"
     else:
         row["available"] = True
     return row
@@ -1826,51 +1898,44 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 self._json({"error": "Нет такого пути"}, 404)
         except (RuntimeError, SystemExit) as e:
             self._json({"error": str(e)}, 400)
+        except EmbedDown as e:
+            self._json({"error": str(e)}, 502)
         except Exception:
             self._json({"error": "Ошибка API"}, 500)
 
     do_PUT = do_DELETE = do_POST
 
     def _add_provider(self, body: dict) -> None:
-        for field in ("id", "type", "url", "model", "api_key_env"):
+        if "api_key_env" in body:
+            raise RuntimeError("ключи задаются только через CLI/конфиг")
+        for field in ("id", "type", "url", "model"):
             if not isinstance(body.get(field, ""), str):
                 raise RuntimeError(f"Поле '{field}' должно быть строкой")
         timeout = body.get("timeout")
         if isinstance(timeout, float) and not math.isfinite(timeout):
             raise RuntimeError("Таймаут должен быть конечным числом")
         pid = body.get("id")
-        with _registry_lock():
-            exists = pid and _provider_key(load_providers(), pid) is not None
-            if not exists:
-                add_provider(
-                    pid,
-                    body.get("type"),
-                    body.get("url"),
-                    body.get("model", ""),
-                    body.get("api_key_env", ""),
-                    timeout,
-                )
-        if exists:
-            self._json({"error": "профиль существует"}, 409)
+        try:
+            add_provider(
+                pid,
+                body.get("type"),
+                body.get("url"),
+                body.get("model", ""),
+                timeout=timeout,
+            )
+        except ProviderConflict as e:
+            self._json({"error": str(e)}, 409)
         else:
             self._json({"id": pid}, 201)
 
     def _delete_provider(self, pid: str) -> None:
-        with _registry_lock():
-            profiles = load_providers()
-            key = _provider_key(profiles, pid)
-            projects = (
-                _projects_using(key, load_registry(), profiles)
-                if key is not None
-                else []
-            )
-            if key is not None and not projects:
-                remove_provider(key)
-        if key is None:
+        try:
+            remove_provider(pid)
+        except ProviderNotFound:
             self._json({"error": "Провайдер не найден"}, 404)
-        elif projects:
+        except ProviderConflict as e:
             self._json(
-                {"error": "Провайдер используется проектами", "projects": projects},
+                {"error": "Провайдер используется проектами", "projects": e.projects},
                 409,
             )
         else:
@@ -1887,36 +1952,45 @@ class _ApiHandler(BaseHTTPRequestHandler):
         for field in ("embed", "rerank"):
             if field in body and not isinstance(body[field], str):
                 raise RuntimeError(f"Поле '{field}' должно быть строкой")
+        cfg = self._project(body.get("project"))
+        pid = cfg["id"]
+        if self.command == "PUT" and embed is None:
+            self._json(_assigned_models(set_project_models(pid, rerank=rerank_id)))
+            return
+        job = {"running": True, "done": 0, "total": 0, "error": None}
         with self.server.reindex_lock:
-            cfg = self._project(body.get("project"))
-            pid = cfg["id"]
-            if self._reindex_status(pid)["running"] and (
-                self.command == "POST" or embed is not None
-            ):
-                response, code = {"error": "Проект уже переиндексируется"}, 409
-            elif self.command == "PUT":
-                cfg = set_project_models(pid, embed=embed, rerank=rerank_id)
-                response, code = _assigned_models(cfg), 200
-            else:
-                # Для панели переиндексация всегда строит новый файл. Без embed
-                # цель — текущий профиль; ошибка сборки не затрагивает активный индекс.
+            if self._reindex_status(pid)["running"]:
+                self._json({"error": "Проект уже переиндексируется"}, 409)
+                return
+            if self.command == "POST":
+                # Для панели переиндексация всегда строит новый файл.
                 if embed is None:
                     embed = _assigned_profile(cfg, "embed")
                 embed = embed or "local-embed"
                 provider_for({"models": {"embed": embed}}, "embed")
-                job = {"running": True, "done": 0, "total": 0, "error": None}
-                thread = threading.Thread(
-                    target=self._run_reindex, args=(pid, embed, job), daemon=True
+                threading.Thread(
+                    target=self._run_reindex, args=(cfg, embed, job), daemon=True
+                ).start()
+            self.server.reindex_jobs[pid] = job
+        if self.command == "POST":
+            self._json({"project": pid}, 202)
+            return
+        succeeded = False
+        try:
+            cfg = set_project_models(pid, embed=embed, rerank=rerank_id, progress=job)
+            succeeded = True
+        finally:
+            with self.server.reindex_lock:
+                job.update(
+                    running=False,
+                    error=None if succeeded else "Переиндексация не удалась",
                 )
-                thread.start()
-                self.server.reindex_jobs[pid] = job
-                response, code = {"project": pid}, 202
-        self._json(response, code)
+        self._json(_assigned_models(cfg))
 
-    def _run_reindex(self, pid: str, embed: str | None, job: dict) -> None:
+    def _run_reindex(self, cfg: dict, embed: str, job: dict) -> None:
         error = None
         try:
-            reindex_project(pid, embed=embed, progress=job)
+            reindex_project(cfg["id"], embed=embed, progress=job, snapshot=cfg)
         except EmbedDown:
             error = "Сервер эмбеддингов не отвечает"
         except (Exception, SystemExit) as e:
@@ -1925,6 +1999,7 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 "профиль изменился во время сборки; повторите",
                 "проект удалён во время сборки; повторите",
                 "корень проекта изменился во время сборки; повторите",
+                "настройки индекса изменились во время сборки; повторите",
             ):
                 error = str(e)
         finally:
@@ -1987,6 +2062,7 @@ def status(cfg: dict) -> None:
     idx = files = kinds = when = stale = embs = "—"
     ep = provider_for(cfg, "embed")  # read-only: дефолт из стора либо env-fallback
     try:
+        ep = _pin_embed(ep)
         db = db_for(cfg, readonly=True, profile=ep)  # нет файла -> None, без mkdir
     except EmbedDown as e:
         embs = f"{_redact_url(ep['url'])} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
@@ -2024,12 +2100,12 @@ def status(cfg: dict) -> None:
         try:
             embed(["ping"], ep)
             embs = (
-                f"{_redact_url(ep['url'])} ({model_id(ep)}) — работает "
+                f"{_redact_url(ep['url'])} ({ep['model']}) — работает "
                 f"(профиль: {ep['id']})"
             )
         except EmbedDown:
             embs = (
-                f"{_redact_url(ep['url'])} ({model_id(ep)}) — НЕ ОТВЕЧАЕТ, "
+                f"{_redact_url(ep['url'])} ({ep['model']}) — НЕ ОТВЕЧАЕТ, "
                 f"запусти сервер эмбеддингов (профиль: {ep['id']})"
             )
         except RuntimeError as e:  # нет env-ключа и т.п.: строка, а не traceback
@@ -2123,24 +2199,33 @@ def _log_progress(msg: str) -> None:
 
 
 def _probe_model(p: dict, timeout: float = 5) -> str:
-    """Свежий GET /models в обход явной model и кэша model_id: providers test
-    обязан ходить в сеть и слать ключ, иначе проходит молча при мёртвом сервере.
-    Нет ключа → RuntimeError (сообщение про имя env-переменной); сбой сети/ответа →
-    EmbedDown (main → rc 1), как у model_id."""
-    url = p["url"].rsplit("/embeddings", 1)[0] + "/models"
-    headers = {}
-    if secret := provider_secret(p):  # вне try: отсутствие ключа — не «сервер мёртв»
-        headers["Authorization"] = f"Bearer {secret}"
+    """Свежий GET /models, в том числе для проверки профиля с явной моделью."""
+    headers = _provider_headers(p)
+    parts = urllib.parse.urlsplit(p["url"])
+    path = parts.path.rstrip("/").removesuffix("/embeddings") + "/models"
+    url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
     try:
-        with urllib.request.urlopen(
+        with _provider_open(
             urllib.request.Request(url, headers=headers), timeout=timeout
         ) as r:
             mid = json.load(r)["data"][0]["id"]
-            if not isinstance(mid, str) or not mid:
+            if (
+                not isinstance(mid, str)
+                or not mid
+                or f"Bearer {mid}" == headers.get("Authorization")
+            ):
                 raise ValueError("Некорректный id модели")
+            mid.encode("utf-8")
             return mid
-    except Exception as e:
-        raise EmbedDown(_embed_down(p)) from e
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise EmbedDown(f"сервер эмбеддингов вернул HTTP {e.code}") from None
+    except (OSError, http.client.HTTPException, OverflowError):
+        raise EmbedDown(_embed_down(p)) from None
+    except (KeyError, TypeError, IndexError, ValueError, RecursionError):
+        raise EmbedDown(
+            "сервер эмбеддингов вернул некорректный список моделей"
+        ) from None
 
 
 def _cmd_providers(args) -> int:
@@ -2310,9 +2395,21 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.cmd == "search":
             cfg = resolve_project(args.project)
-            update(cfg, log=_log_progress)
+            ep = _pin_embed(provider_for(cfg, "embed"))
+            update(cfg, log=_log_progress, profile=ep)
             print(file=sys.stderr, flush=True)  # завершить строку прогресса
-            print(fmt(*Index(cfg).search(args.query, kind=args.kind, path=args.path)))
+            idx = Index(cfg, readonly=True, profile=ep)
+            try:
+                print(
+                    fmt(
+                        *idx.search(
+                            args.query, kind=args.kind, path=args.path, refresh=False
+                        )
+                    )
+                )
+            finally:
+                if idx.db is not None:
+                    idx.db.close()
         elif args.cmd == "serve":
             print(f"project-search API: http://127.0.0.1:{args.port}")
             try:
@@ -2329,7 +2426,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         else:
             selftest()
-    except EmbedDown as e:
+    except (EmbedDown, RuntimeError) as e:
         print(file=sys.stderr, flush=True)  # завершить строку прогресса перед ошибкой
         print(str(e), file=sys.stderr)
         return 1

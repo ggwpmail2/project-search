@@ -95,7 +95,6 @@ def child_env(tmp_path, monkeypatch):
         url = f"http://127.0.0.1:{srv.server_address[1]}/v1/embeddings"
         monkeypatch.setattr(ps, "EMBED_URL", url)
         monkeypatch.setattr(ps, "RERANK_URL", "0")  # реранкер не трогаем
-        monkeypatch.setattr(ps, "_model", None)  # кэш id модели между тестами
         for var in (
             "no_proxy",
             "NO_PROXY",

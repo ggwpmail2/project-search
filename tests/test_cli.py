@@ -219,6 +219,27 @@ def test_providers_list_add_remove_cli(tmp_path, monkeypatch, capsys):
         ps.main(["providers", "remove", "cloud"])
 
 
+def test_cli_cannot_replace_or_remove_an_assigned_provider(project):
+    ps.save_registry({"p": project})
+    ps.add_provider("cloud", "embed", "https://api.example/v1/embeddings", "original")
+    ps.set_project_models("p", embed="cloud")
+    with pytest.raises(SystemExit, match="существует"):
+        ps.main(
+            [
+                "providers",
+                "add",
+                "cloud",
+                "--type",
+                "embed",
+                "--url",
+                "https://other.example/v1/embeddings",
+            ]
+        )
+    with pytest.raises(SystemExit, match="проектами: p"):
+        ps.main(["providers", "remove", "cloud"])
+    assert ps.load_providers()["cloud"]["model"] == "original"
+
+
 def test_providers_test_cli(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     # мёртвый embed с ЯВНОЙ model: раньше test проходил молча (model_id без сети)
@@ -243,7 +264,7 @@ def test_providers_test_cli(tmp_path, monkeypatch, capsys):
             return _R({"results": [{"index": 0, "relevance_score": 0.5}]})
         return _R({"data": [{"id": "fresh"}]})
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     ps.add_provider(
         "cloud",
         "embed",
@@ -296,7 +317,7 @@ def test_url_credentials_redacted_in_cli_and_status(tmp_path, monkeypatch, capsy
     capsys.readouterr()
     rc = ps.main(["status", "p"])  # мёртвый хост: ping падает, строка вместо сбоя
     out, err = capsys.readouterr()
-    assert rc == 0 and "НЕ ОТВЕЧАЕТ" in out
+    assert rc == 0 and "Некорректный URL провайдера" in out
     assert "user:pass" not in out and "user:pass" not in err
     assert "127.0.0.1:1" in out
 

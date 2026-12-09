@@ -1,8 +1,10 @@
+import hashlib
 import json
 import os
 import sqlite3
 import threading
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -180,7 +182,7 @@ def test_embed_uses_profile_url_model_and_secret(tmp_path, monkeypatch):
             {"data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(n)]}
         )
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     p = ps.add_provider(
         "cloud",
         "embed",
@@ -225,6 +227,7 @@ def test_rerank_profile_order_url_and_silent_fail(tmp_path, monkeypatch):
             raise urllib.error.URLError("refused")
         seen["url"] = req.full_url
         seen["timeout"] = timeout
+        seen["model"] = json.loads(req.data).get("model")
         return _Resp(
             {
                 "results": [
@@ -234,11 +237,14 @@ def test_rerank_profile_order_url_and_silent_fail(tmp_path, monkeypatch):
             }
         )
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
-    p = ps.add_provider("rr", "rerank", "https://api.example/v1/rerank", timeout=4)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
+    p = ps.add_provider(
+        "rr", "rerank", "https://api.example/v1/rerank", "ranker", timeout=4
+    )
     assert ps.rerank("q", ["d0", "d1"], p) == [1, 0]
     assert seen["url"] == "https://api.example/v1/rerank"
     assert seen["timeout"] == 4  # таймаут берётся из профиля, а не захардкожен
+    assert seen["model"] == "ranker"
     # недоступный провайдер — молча None, без исключения
     bad = ps.add_provider("bad", "rerank", "http://127.0.0.1:1/v1/rerank")
     assert ps.rerank("q", ["d0", "d1"], bad) is None
@@ -269,9 +275,6 @@ def test_status_and_errors_do_not_leak_token(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PROJECT_SEARCH_RERANK_URL", "0")  # сид: реранкер выкл и в сторе
     monkeypatch.setattr(ps, "RERANK_URL", "0")
     monkeypatch.setenv("MY_KEY", "topsecret")
-    monkeypatch.setattr(
-        ps, "_model", None
-    )  # чистый кэш /models: тест независим от порядка
 
     def urlopen(req, timeout=None):
         if "api.example" in req.full_url and req.data:  # POST — сервер эхо-нет токен
@@ -289,7 +292,7 @@ def test_status_and_errors_do_not_leak_token(tmp_path, monkeypatch, capsys):
             )
         return _Resp({"data": [{"id": "fake"}]})  # GET /models
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     root = tmp_path / "p"
     root.mkdir()
     (root / "a.md").write_text("# Т\n" + "текст " * 100, encoding="utf-8")
@@ -328,7 +331,7 @@ def test_search_no_http_when_rerank_opted_out(tmp_path, monkeypatch, fake_model)
         calls.append(req.full_url)
         return _Resp({"results": [{"index": 0, "relevance_score": 1.0}]})
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     for off in ("", "0"):
         cfg["models"] = {"rerank": off}
         _, hits = ps.Index(cfg).search("текст", kind="text")
@@ -359,25 +362,24 @@ def test_implicit_selection_uses_stored_default(tmp_path, monkeypatch):
     assert ps.provider_for(cfg, "embed")["url"] == ps.EMBED_URL
 
 
-def test_model_cache_keyed_by_profile_identity(tmp_path, monkeypatch):
+def test_model_lookup_uses_profile_credentials_on_each_operation(tmp_path, monkeypatch):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(ps, "_model", None)  # чистый кэш: тест не зависит от порядка
     seen = []
 
     def urlopen(req, timeout=None):
         seen.append(req.get_header("Authorization"))
         return _Resp({"data": [{"id": f"m{len(seen)}"}]})
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     monkeypatch.setenv("K1", "v1")
     monkeypatch.setenv("K2", "v2")
     url = "https://api.example/v1/embeddings"
     a = ps.add_provider("a", "embed", url, api_key_env="K1")
     b = ps.add_provider("b", "embed", url, api_key_env="K2")
     assert ps.model_id(a) == "m1"
-    # один endpoint, другой ключ: кэш не отдаёт чужой id и не пропускает Bearer
     assert ps.model_id(b) == "m2"
-    assert seen == ["Bearer v1", "Bearer v2"]
+    assert ps.model_id(b) == "m3"
+    assert seen == ["Bearer v1", "Bearer v2", "Bearer v2"]
 
 
 def test_db_path_accepts_resolved_profile(tmp_path, monkeypatch, project):
@@ -447,19 +449,17 @@ def test_add_provider_rejects_wrong_field_types(tmp_path, monkeypatch):
     assert "t" not in prov and "m" not in prov  # битый профиль не сохранён
 
 
-def test_model_cache_concurrent_pairs_stay_consistent(tmp_path, monkeypatch):
-    # два потока, один endpoint, разные ключи: барьер держит оба запроса в полёте,
-    # пока кэш пуст — публикация пары должна быть атомарной, каждый получает своё
+def test_concurrent_model_lookups_stay_consistent(tmp_path, monkeypatch):
+    # Два потока, один endpoint, разные ключи: барьер держит оба запроса в полёте.
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(ps, "_model", None)
     barrier = threading.Barrier(2, timeout=10)
 
     def urlopen(req, timeout=None):
         auth = req.get_header("Authorization")
-        barrier.wait()  # оба lookup миновали кэш и стоят в HTTP одновременно
+        barrier.wait()
         return _Resp({"data": [{"id": "for-" + auth.split()[-1]}]})
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     monkeypatch.setenv("K1", "v1")
     monkeypatch.setenv("K2", "v2")
     url = "https://api.example/v1/embeddings"
@@ -616,7 +616,9 @@ def test_reindex_works_while_active_provider_unavailable(
     ps.save_registry({"p": project})
     ps.update(project)
     ps.add_provider("dead", "embed", "http://127.0.0.1:1/v1/embeddings")
-    ps.set_project_models("p", embed="dead")  # активный: мёртвый, без model
+    ps.set_project_models(
+        "p", embed="dead"
+    )  # активный: без явной модели (пока отвечает)
     ps.add_provider("e2", "embed", ps.EMBED_URL, model="fake")
 
     def model_id_down(profile=None):
@@ -912,10 +914,7 @@ def test_index_after_switch_writes_to_pointed_db(tmp_path, monkeypatch, project)
     assert files_in(old_db) == 1  # старый индекс не тронут
 
 
-def test_changing_embed_profile_drops_db_pointer(tmp_path, monkeypatch, project):
-    # указатель строился под конкретный профиль: смена назначения без reindex
-    # снимает его (иначе поиск эмбедил бы новым профилем по старым векторам),
-    # повторное назначение того же профиля указатель сохраняет
+def test_model_cli_switches_index_pointer(tmp_path, monkeypatch, project):
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
     ps.save_registry({"p": project})
     ps.update(project)
@@ -924,10 +923,30 @@ def test_changing_embed_profile_drops_db_pointer(tmp_path, monkeypatch, project)
     assert ps.load_registry()["p"]["db"] == out["db"]
     ps.set_project_models("p", embed="e2")  # та же назначка — указатель остаётся
     assert ps.load_registry()["p"]["db"] == out["db"]
-    ps.set_project_models("p", embed="local-embed")  # смена — указатель снят
+    assert ps.main(["model", "p", "--embed", "local-embed"]) == 0
     reg = ps.load_registry()["p"]
-    assert "db" not in reg and "db_model" not in reg
-    assert ps.db_path(reg) == ps.db_path(project)  # снова считается по профилю
+    assert reg["models"]["embed"] == "local-embed" and reg["db_model"] == "fake"
+    assert reg["db"] != out["db"] and Path(reg["db"]).exists()
+    assert Path(out["db"]).exists()
+
+
+def test_model_change_stages_if_only_a_previous_key_exists(project, monkeypatch):
+    ps.save_registry({"p": project})
+    key = hashlib.sha1(f"{project['root']}\0local-embed\0fake\0p".encode()).hexdigest()[
+        :12
+    ]
+    legacy = ps.cache_dir() / f"{key}.db"
+    ps.update({**project, "_db_override": str(legacy)})
+    before = legacy.read_bytes()
+    ps.add_provider("next", "embed", ps.EMBED_URL, model="next-model")
+
+    def fail(*args):
+        raise ps.EmbedDown("provider down")
+
+    monkeypatch.setattr(ps, "embed", fail)
+    with pytest.raises(ps.EmbedDown):
+        ps.set_project_models("p", embed="next")
+    assert ps.load_registry()["p"] == project and legacy.read_bytes() == before
 
 
 def test_interrupt_after_save_keeps_selected_db(tmp_path, monkeypatch, project):
@@ -966,6 +985,194 @@ def test_db_pointer_inactive_when_model_changes(tmp_path, monkeypatch, project):
     pointed = Path(out["db"])
     assert out["db_model"] == "fake"  # модель сборки зафиксирована
     assert ps.db_path(ps.load_registry()["p"]) == pointed  # указатель активен
-    monkeypatch.setattr(ps, "model_id", lambda *a, **k: "other")  # сервер сменил модель
+    profiles = ps.load_providers()
+    profiles["e2"]["model"] = "other"
+    ps.save_providers(profiles)
     fallback = ps.db_path(ps.load_registry()["p"])
     assert fallback != pointed and fallback.suffix == ".db"  # вычисленный путь
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "?key=secret",
+        "?API_KEY=secret",
+        "?%74oken=secret",
+        "?access_token=secret",
+        "?sig=secret",
+        "?signature=secret",
+    ],
+)
+def test_provider_query_credentials_rejected_in_add_and_seed(
+    tmp_path, monkeypatch, suffix
+):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    url = "https://api.example/v1/embeddings" + suffix
+    with pytest.raises(SystemExit) as exc:
+        ps.add_provider("bad", "embed", url)
+    assert "secret" not in str(exc.value)
+    assert "secret" not in ps._redact_url(url)
+    ps.providers_path().unlink(missing_ok=True)
+    monkeypatch.setenv("PROJECT_SEARCH_EMBED_URL", url)
+    with pytest.raises(RuntimeError) as exc:
+        ps.load_providers()
+    assert "secret" not in str(exc.value) and not ps.providers_path().exists()
+
+
+def test_authenticated_non_loopback_provider_requires_https(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    with pytest.raises(SystemExit, match="HTTPS"):
+        ps.add_provider(
+            "bad", "embed", "http://example.test/embeddings", api_key_env="KEY"
+        )
+    assert "bad" not in ps.load_providers()
+
+
+def test_provider_redirect_never_forwards_bearer(monkeypatch):
+    monkeypatch.setenv("REDIRECT_TEST_KEY", "local-test-secret")
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/v1/models":
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{other.server_port}/target"
+                )
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"unexpected"}]}')
+
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server,
+        ThreadingHTTPServer(("127.0.0.1", 0), Handler) as other,
+    ):
+        threads = [
+            threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.01})
+            for s in (server, other)
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            profile = {
+                "id": "test",
+                "url": f"http://127.0.0.1:{server.server_port}/v1/embeddings",
+                "api_key_env": "REDIRECT_TEST_KEY",
+            }
+            with pytest.raises(ps.EmbedDown):
+                ps.model_id(profile)
+        finally:
+            for s, thread in zip((server, other), threads):
+                s.shutdown()
+                thread.join()
+    assert seen == [("/v1/models", "Bearer local-test-secret")]
+
+
+@pytest.mark.parametrize(
+    "change", ["embed", "db", "exts", "exclude", "kinds", "rerank"]
+)
+def test_stage_checks_live_index_settings_and_merges_rerank(
+    project, monkeypatch, change
+):
+    ps.save_registry({"p": project})
+    ps.add_provider("next", "embed", ps.EMBED_URL, model="next-model")
+    original = ps.embed
+
+    def concurrent_write(texts, profile):
+        current = ps.load_registry()
+        cfg = current["p"]
+        if change == "embed":
+            cfg["models"] = {"embed": "local-embed"}
+        elif change == "db":
+            cfg["db"] = "newer.db"
+        elif change == "kinds":
+            cfg.pop("text")
+        elif change == "rerank":
+            ps.set_project_models("p", rerank="")
+            return original(texts, profile)
+        else:
+            cfg["text"][change] = [] if change == "exts" else "new-rule"
+        ps.save_registry(current)
+        return original(texts, profile)
+
+    monkeypatch.setattr(ps, "embed", concurrent_write)
+    if change == "rerank":
+        assert ps.reindex_project("p", "next")["models"] == {
+            "rerank": "",
+            "embed": "next",
+        }
+    else:
+        with pytest.raises(RuntimeError, match="изменил"):
+            ps.reindex_project("p", "next")
+        assert not list(ps.cache_dir().glob("*.db"))
+        assert ps.load_registry()["p"].get("models", {}).get("embed") != "next"
+
+
+def test_staged_build_and_open_index_pin_discovered_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(ps, "RERANK_URL", "0")
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "a.md").write_text("first document")
+    (root / "b.md").write_text("second document")
+    ps.add_project("p", str(root), ["text"])
+    ps.set_project_models("p", rerank="")
+    url = "https://example.test/v1/embeddings"
+    ps.add_provider("next", "embed", url)
+    calls = []
+
+    def provider(req, timeout=None):
+        body = json.loads(req.data) if req.data else None
+        calls.append((req.full_url, body and body.get("model")))
+        if body is None:
+            return _Resp({"data": [{"id": "discovered"}]})
+        return _Resp(
+            {"model": "discovered", "data": [{"index": 0, "embedding": [1, 0]}]}
+        )
+
+    monkeypatch.setattr(ps, "_provider_open", provider)
+    cfg = ps.reindex_project("p", "next")
+    assert cfg["db_model"] == "discovered"
+    models_url = "https://example.test/v1/models"
+    assert calls == [(models_url, None), (url, "discovered"), (url, "discovered")]
+    idx = ps.Index(cfg, readonly=True)
+    try:
+        profiles = ps.load_providers()
+        profiles["next"].update(
+            url="https://different.test/v1/embeddings", model="other"
+        )
+        ps.save_providers(profiles)
+        transfers = {}
+        assert idx.search("document", refresh=False, transfers=transfers)[1]
+        assert calls[-2:] == [(models_url, None), (url, "discovered")]
+        assert transfers["embed"]["model"] == "discovered"
+    finally:
+        idx.db.close()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"model": "different-private-id", "data": [{"index": 0, "embedding": [1, 0]}]},
+        {"model": "pinned", "data": [{"index": 0, "embedding": ["private-value", 0]}]},
+    ],
+)
+def test_bad_embed_response_fails_without_exposing_provider_values(
+    project, monkeypatch, data
+):
+    ps.add_provider(
+        "next", "embed", "https://example.test/v1/embeddings", model="pinned"
+    )
+    project["models"] = {"embed": "next"}
+    monkeypatch.setattr(ps, "embed", EMBED_TRANSPORT)
+    monkeypatch.setattr(ps, "_provider_open", lambda *a, **k: _Resp(data))
+    with pytest.raises(RuntimeError) as exc:
+        ps.update(project)
+    assert "private" not in str(exc.value)
+    assert "private" not in ps.progress_path(project).read_text()
+
+
+EMBED_TRANSPORT = ps.embed

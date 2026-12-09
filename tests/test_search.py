@@ -162,15 +162,15 @@ BAD_RERANK = [
 @pytest.mark.parametrize("payload", BAD_RERANK)
 def test_rerank_malformed_returns_none(monkeypatch, payload):
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
-    monkeypatch.setattr(ps.urllib.request, "urlopen", _urlopen(payload))
+    monkeypatch.setattr(ps, "_provider_open", _urlopen(payload))
     assert ps.rerank("q", ["d0", "d1", "d2", "d3"]) is None
 
 
 def test_rerank_valid_permutation(monkeypatch):
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         _urlopen(
             {
                 "results": [
@@ -187,8 +187,8 @@ def test_rerank_rejects_boolean_score(monkeypatch):
     # True/False — подвид int, но не настоящий score: порядок по ним бессмысленен
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         _urlopen(
             {
                 "results": [
@@ -205,8 +205,8 @@ def test_rerank_rejects_boolean_score(monkeypatch):
 def test_rerank_rejects_nonfinite_score(monkeypatch, score):
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         _urlopen(
             {
                 "results": [
@@ -224,8 +224,8 @@ def test_rerank_accepts_huge_int_score(monkeypatch):
     # проходить без вызова isfinite (сортировка по -score для int тоже точная, float 1e309 = inf)
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         _urlopen(
             {
                 "results": [
@@ -246,7 +246,7 @@ def test_search_falls_back_to_vector_when_rerank_broken(multi, monkeypatch, payl
         "текст", k=10, kind="text"
     )  # rerank выключен → векторный порядок
     monkeypatch.setattr(ps, "RERANK_URL", "http://fake/v1/rerank")
-    monkeypatch.setattr(ps.urllib.request, "urlopen", _urlopen(payload))
+    monkeypatch.setattr(ps, "_provider_open", _urlopen(payload))
     _, hits = idx.search("текст", k=10, kind="text")
     assert [(h[2], h[3]) for h in hits] == [(h[2], h[3]) for h in base]
 

@@ -172,37 +172,36 @@ if (typeof document !== "undefined") {
       disableControls(false);
     }
 
-    for (const [kind, select] of [
-      ["embed", embed],
-      ["rerank", rerank],
-    ]) {
-      select.onchange = async () => {
-        disableControls(true);
-        try {
-          models = await sendJSON("/api/model", "PUT", {
-            project,
-            [kind]: select.value,
-          });
-          status.textContent = "";
-        } catch (e) {
-          status.textContent = e.message;
-        } finally {
-          select.value = models[kind] ?? "";
-          disableControls(false);
-        }
-      };
-    }
-    reindex.onclick = async () => {
+    rerank.onchange = async () => {
       disableControls(true);
+      try {
+        models = await sendJSON("/api/model", "PUT", {
+          project,
+          rerank: rerank.value,
+        });
+        status.textContent = "";
+      } catch (e) {
+        status.textContent = e.message;
+      } finally {
+        rerank.value = models.rerank ?? "";
+        disableControls(false);
+      }
+    };
+
+    async function startReindex(target) {
+      disableControls(true);
+      embed.value = models.embed;
       status.textContent = "Запускаем переиндексацию…";
       try {
-        await sendJSON("/api/reindex", "POST", { project, embed: embed.value });
-        poll(true);
+        await sendJSON("/api/reindex", "POST", { project, embed: target });
+        await poll(true);
       } catch (e) {
         status.textContent = e.message;
         disableControls(false);
       }
-    };
+    }
+    embed.onchange = () => startReindex(embed.value);
+    reindex.onclick = () => startReindex(models.embed);
     disableControls(true);
     return { row, poll };
   }
@@ -223,13 +222,17 @@ if (typeof document !== "undefined") {
       $("providers-status").textContent = "";
       const rows = await Promise.all(
         projects.map(async ({ id }) => {
-          const models = await getJSON("/api/model", { project: id });
-          return buildModelRow(id, providers, models);
+          try {
+            const models = await getJSON("/api/model", { project: id });
+            return buildModelRow(id, providers, models);
+          } catch (e) {
+            return { row: buildTextRow([id, "", "", e.message]) };
+          }
         }),
       );
       if (seq !== modelsSeq) return;
       $("model-rows").replaceChildren(...rows.map(({ row }) => row));
-      for (const { poll } of rows) poll();
+      for (const { poll } of rows) poll?.();
     } catch (e) {
       if (seq !== modelsSeq) return;
       $("providers-status").textContent = "";

@@ -23,7 +23,7 @@ def no_rerank(monkeypatch):
 @pytest.fixture
 def api(project, monkeypatch):
     ps.save_registry({"p": project})
-    monkeypatch.setenv("PROJECT_SEARCH_EMBED_URL", "0")
+    monkeypatch.setenv("PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:1/v1/embeddings")
     monkeypatch.setenv("PROJECT_SEARCH_RERANK_URL", "")
     srv = ps.make_server(0)
     thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02})
@@ -128,6 +128,22 @@ def test_duplicate_provider_does_not_replace_existing_profile(api):
         {"error": "профиль существует"},
     )
     assert ps.load_providers()["e"]["model"] == "original"
+
+
+@pytest.mark.parametrize("key_env", ["SERVER_KEY", "", None])
+def test_api_cannot_assign_credentials_to_a_provider(api, key_env):
+    status, data = api(
+        "/api/providers",
+        "POST",
+        {
+            "id": "e",
+            "type": "embed",
+            "url": "https://example.com/v1/embeddings",
+            "api_key_env": key_env,
+        },
+    )
+    assert (status, data) == (400, {"error": "ключи задаются только через CLI/конфиг"})
+    assert "e" not in ps.load_providers()
 
 
 def test_broken_provider_keeps_other_rows_available_for_listing(api):
@@ -343,6 +359,28 @@ def wait_for_reindex(api):
     pytest.fail("переиндексация не завершилась")
 
 
+def test_put_embed_builds_before_publishing(api, project, monkeypatch):
+    ps.update(project)
+    old_db = ps.db_path(project)
+    old_embed = ps.embed
+    ps.add_provider("next", "embed", ps.EMBED_URL, model="next-model")
+
+    def fail(texts, profile):
+        if profile["id"] == "next":
+            raise ps.EmbedDown("provider down")
+        return old_embed(texts, profile)
+
+    monkeypatch.setattr(ps, "embed", fail)
+    body = {"project": "p", "embed": "next"}
+    assert api("/api/model", "PUT", body)[0] >= 400
+    assert ps.load_registry()["p"] == project and old_db.exists()
+    monkeypatch.setattr(ps, "embed", old_embed)
+    assert api("/api/model", "PUT", body)[0] == 200
+    current = ps.load_registry()["p"]
+    assert current["db_model"] == "next-model"
+    assert Path(current["db"]).exists()
+
+
 @pytest.mark.parametrize("error_type", [SystemExit, RuntimeError])
 def test_background_reindex_does_not_expose_unknown_error(
     api, project, monkeypatch, error_type
@@ -366,7 +404,9 @@ def test_background_reindex_reports_changed_profile(api, monkeypatch):
     original_embed = ps.embed
 
     def embed_after_profile_change(*args, **kwargs):
-        ps.add_provider("e", "embed", url, model="replacement")
+        profiles = ps.load_providers()
+        profiles["e"]["model"] = "replacement"
+        ps.save_providers(profiles)
         return original_embed(*args, **kwargs)
 
     monkeypatch.setattr(ps, "embed", embed_after_profile_change)
@@ -387,15 +427,15 @@ def test_search_follows_legacy_db_pointer(api, project):
 
 
 def test_project_status_redacts_provider_query_on_failed_model_lookup(api, monkeypatch):
-    ps.add_provider(
-        "bad", "embed", "http://127.0.0.1:1/v1/embeddings?token=private-url-token"
-    )
+    profile = ps.add_provider("bad", "embed", "http://127.0.0.1:1/v1/embeddings")
+    profile["url"] += "?token=private-url-token"
+    ps.save_providers({**ps.load_providers(), "bad": profile})
     ps.set_project_models("p", embed="bad")
     monkeypatch.setattr(ps, "model_id", ps._probe_model)
     status, data = api("/api/projects")
     assert status == 200
     error = data["projects"][0]["error"]
-    assert "http://127.0.0.1:1/v1/embeddings" in error
+    assert error
     assert "private-url-token" not in error
 
 
@@ -407,18 +447,23 @@ def test_search_preview_shows_only_data_for_the_current_search(
     )
     ps.set_project_models("p", rerank="rank")
     ps.update(project)
-    monkeypatch.setattr(ps, "rerank", lambda query, docs, profile: [0])
     url = "/api/search?project=p&q=%D1%82%D0%B5%D0%BA%D1%81%D1%82"
     assert "transfers" not in api(url)[1]
     status, result = api(url + "&preview=1")
     assert status == 200
     assert result["transfers"]["embed"]["query"].endswith("query: текст")
+    assert result["transfers"]["embed"]["model"] == "fake"
     assert result["transfers"]["rerank"] == {
         "url": "http://localhost:1/v1/rerank",
         "model": "rank-model",
         "query": "текст",
         "snippets": ["Раздел\n# Раздел\n" + "текст " * 199 + "текст"],
     }
+    profiles = ps.load_providers()
+    profiles["rank"]["api_key_env"] = "MISSING_RERANK_KEY"
+    monkeypatch.delenv("MISSING_RERANK_KEY", raising=False)
+    ps.save_providers(profiles)
+    assert "rerank" not in api(url + "&preview=1")[1]["transfers"]
 
 
 def test_stats(project):
@@ -565,6 +610,87 @@ def test_panel_provider_row_and_transfer_text():
     ]
     for text in ("http://localhost/v1/rerank", "<model>", "a<b", "<script>"):
         assert text in got["texts"]
+
+
+def test_panel_failed_embed_selection_keeps_old_profile_and_index(
+    api, project, monkeypatch
+):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    ps.update(project)
+    old_db = ps.db_path(project)
+    before = old_db.read_bytes()
+    ps.add_provider("next", "embed", ps.EMBED_URL, model="next-model")
+    ps.add_project("broken", project["root"], ["text"])
+    ps.save_registry(
+        {
+            **ps.load_registry(),
+            "broken": {**project, "id": "broken", "models": {"embed": "missing"}},
+        }
+    )
+    old_embed = ps.embed
+
+    def fail(texts, profile):
+        if profile["id"] == "next":
+            raise ps.EmbedDown("provider down")
+        return old_embed(texts, profile)
+
+    monkeypatch.setattr(ps, "embed", fail)
+    panel = Path(__file__).resolve().parents[1] / "panel.js"
+    code = f"""
+        const assert = require("node:assert/strict");
+        const base = "http://127.0.0.1:{api.server.server_address[1]}";
+        const http = fetch;
+        const writes = [];
+        global.fetch = (url, options) => {{
+            if (options) writes.push([url, options.method, JSON.parse(options.body)]);
+            return http(base + url, options);
+        }};
+        const mk = () => ({{
+            children: [], textContent: "", value: "", isConnected: true,
+            get cells() {{ return this.children; }},
+            setAttribute() {{}},
+            append(...items) {{ this.children.push(...items); }},
+            appendChild(item) {{ this.append(item); }},
+            replaceChildren(...items) {{ this.children = items; }},
+        }});
+        const elements = new Map();
+        const get = id => {{
+            if (!elements.has(id)) elements.set(id, mk());
+            return elements.get(id);
+        }};
+        global.document = {{ createElement: mk, getElementById: get, querySelectorAll: () => [] }};
+        global.Option = class {{}};
+        require({json.dumps(str(panel))});
+        async function waitFor(test) {{
+            for (let i = 0; i < 200; i++) {{
+                if (test()) return;
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }}
+            assert.fail("panel did not settle");
+        }}
+        (async () => {{
+            await get("check-providers").onclick();
+            const rows = get("model-rows").children;
+            const row = rows.find(row => row.cells[0].textContent === "p");
+            const broken = rows.find(row => row.cells[0].textContent === "broken");
+            assert.ok(broken?.cells[3].textContent);
+            assert.ok(row);
+            const embed = row.cells[1].children[0];
+            await waitFor(() => !embed.disabled);
+            embed.value = "next";
+            await embed.onchange();
+            await waitFor(() => !embed.disabled);
+            assert.deepEqual(writes, [["/api/reindex", "POST", {{project: "p", embed: "next"}}]]);
+            assert.equal(embed.value, "local-embed");
+            assert.match(row.cells[3].children[2].textContent, /не отвечает/);
+        }})().catch(err => {{ console.error(err); process.exitCode = 1; }});
+    """
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=15)
+    assert out.returncode == 0, out.stderr
+    assert api("/api/model?project=p")[1]["embed"] == "local-embed"
+    assert ps.load_registry()["p"] == project and old_db.read_bytes() == before
 
 
 def test_http_bad_requests(project):

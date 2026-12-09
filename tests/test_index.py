@@ -81,15 +81,15 @@ def test_embed_rejects_short_or_bad_index_response(monkeypatch):
             {"data": [{"index": 0, "embedding": [1.0, 0.0]} for _ in range(n - 1)]}
         )
 
-    monkeypatch.setattr(ps.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(ps, "_provider_open", urlopen)
     with pytest.raises(RuntimeError):
         ps.embed(["a", "b", "c"])  # меньше векторов, чем входов, и индексы не 0..n-1
 
 
 def test_embed_rejects_zero_vector(monkeypatch):
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         lambda req, timeout=None: _Resp(
             {"data": [{"index": 0, "embedding": [0.0, 0.0]}]}
         ),
@@ -166,8 +166,8 @@ def test_embed_rejects_infinite_norm(monkeypatch):
     # [1e30, 0] конечен в float32, но норма переполняется в inf;
     # деление даёт нулевой вектор — он должен быть отвергнут
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         lambda req, timeout=None: _Resp(
             {"data": [{"index": 0, "embedding": [1e30, 0.0]}]}
         ),
@@ -280,8 +280,8 @@ def test_concurrent_updates_serialized(project):
 def test_embed_rejects_tiny_norm(monkeypatch):
     # [1e-38, 0] — денормальная норма: отвергается ДО деления, без предупреждений
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         lambda req, timeout=None: _Resp(
             {"data": [{"index": 0, "embedding": [1e-38, 0.0]}]}
         ),
@@ -293,8 +293,8 @@ def test_embed_rejects_tiny_norm(monkeypatch):
 def test_embed_infinite_norm_emits_no_warning(monkeypatch):
     # [1e30, 0] переполняет норму в inf: отвергается, но БЕЗ numpy-предупреждения
     monkeypatch.setattr(
-        ps.urllib.request,
-        "urlopen",
+        ps,
+        "_provider_open",
         lambda req, timeout=None: _Resp(
             {"data": [{"index": 0, "embedding": [1e30, 0.0]}]}
         ),
