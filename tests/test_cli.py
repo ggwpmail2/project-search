@@ -77,11 +77,11 @@ def test_add_kind_default_and_repeat(tmp_path, monkeypatch):
     assert set(ps.KINDS) & set(ps.load_registry()["c"]) == {"code"}
 
 
-def _down(texts):
+def _down(texts, *a, **k):
     raise ps.EmbedDown(ps.EMBED_DOWN)
 
 
-def _down_model():
+def _down_model(*a, **k):
     raise ps.EmbedDown(ps.EMBED_DOWN)
 
 
@@ -104,7 +104,7 @@ def test_status_embed_down_reports_rerank_and_rc1(
     # индекс (путь = хэш модели) недоступен — строки индекса печатаются как "—"
     assert "индекс:      —" in out
     # модель известна, индекс открыт — падает только ping: пишем аутейдж с моделью, rc 0
-    monkeypatch.setattr(ps, "model_id", lambda: "fake")
+    monkeypatch.setattr(ps, "model_id", lambda *a, **k: "fake")
     rc = ps.main(["status", "p"])
     assert rc == 0
     out = capsys.readouterr().out

@@ -4,7 +4,7 @@ import pytest
 import project_search as ps
 
 
-def _fake_embed(texts):
+def _fake_embed(texts, *a, **k):
     v = np.array(
         [[len(t) % 13 + 1, sum(map(ord, t)) % 17 + 1] for t in texts], dtype=np.float32
     )
@@ -14,7 +14,7 @@ def _fake_embed(texts):
 @pytest.fixture
 def fake_model(monkeypatch):
     monkeypatch.setattr(ps, "embed", _fake_embed)
-    monkeypatch.setattr(ps, "model_id", lambda: "fake")
+    monkeypatch.setattr(ps, "model_id", lambda *a, **k: "fake")
 
 
 @pytest.fixture

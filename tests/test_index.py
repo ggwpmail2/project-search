@@ -48,7 +48,7 @@ def test_embed_input_carries_prefix_and_head(project, monkeypatch):
     real = ps.embed
     inputs = []
 
-    def spy(texts):
+    def spy(texts, *a, **k):
         inputs.extend(texts)
         return real(texts)
 
@@ -114,7 +114,7 @@ def test_update_aborts_on_short_embed_without_touching_rows(project, monkeypatch
     import numpy as np
 
     monkeypatch.setattr(
-        ps, "embed", lambda ts: np.ones((len(ts) - 1, 2), dtype=np.float32)
+        ps, "embed", lambda ts, *a, **k: np.ones((len(ts) - 1, 2), dtype=np.float32)
     )
     with pytest.raises(RuntimeError):
         ps.update(project)
@@ -377,7 +377,7 @@ def test_partial_update_invalidates_matrix_cache(tmp_path, monkeypatch, fake_mod
     monkeypatch.setattr(ps, "changes", ordered)
     real_embed = ps.embed
 
-    def failing(texts):
+    def failing(texts, *a, **k):
         if any("бетауникальный" in t for t in texts):
             raise RuntimeError("boom")
         return real_embed(texts)

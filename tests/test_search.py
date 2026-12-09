@@ -86,13 +86,13 @@ def test_hit_shape_and_raw_cosine_score(project):
 def test_score_is_known_cosine(tmp_path, monkeypatch):
     # куски нормализованы на записи → score = скалярное произведение = косинус
     monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
-    monkeypatch.setattr(ps, "model_id", lambda: "fake")
+    monkeypatch.setattr(ps, "model_id", lambda *a, **k: "fake")
     root = tmp_path / "proj"
     root.mkdir()
     (root / "a.md").write_text("# S\n" + "слово " * 50, encoding="utf-8")
     cfg = ps.default_config("p", str(root), ["text"])
 
-    def fake_embed(texts):
+    def fake_embed(texts, *a, **k):
         # вектор запроса [0.6,0.8] и вектор куска [1,0] оба единичные → dot = 0.6
         return np.array(
             [[0.6, 0.8] if "| query:" in t else [1.0, 0.0] for t in texts],
@@ -132,7 +132,9 @@ def test_rerank_reorders(multi, monkeypatch):
     idx = ps.Index(multi)
     _, base = idx.search("текст", k=10, kind="text")
     assert len(base) >= 2 and base[0][2] != base[-1][2]
-    monkeypatch.setattr(ps, "rerank", lambda q, docs: list(range(len(docs)))[::-1])
+    monkeypatch.setattr(
+        ps, "rerank", lambda q, docs, *a, **k: list(range(len(docs)))[::-1]
+    )
     _, rev = idx.search("текст", k=10, kind="text")
     assert len(rev) == len(base) and rev[0][2] == base[-1][2]
 
@@ -265,7 +267,7 @@ def test_path_filter_finds_outside_pool(tmp_path, monkeypatch, fake_model):
     (root / "b.md").write_text("# B\n" + "слово " * 100, encoding="utf-8")
     cfg = ps.default_config("p", str(root), ["text"])
 
-    def fake_embed(texts):
+    def fake_embed(texts, *a, **k):
         # a.md ближе к запросу, чем b.md → без path-фильтра b.md выпал бы из POOL=1
         out = []
         for t in texts:

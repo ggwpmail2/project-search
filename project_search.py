@@ -131,6 +131,147 @@ def save_registry(reg: dict[str, dict]) -> None:
         raise
 
 
+def providers_path() -> Path:
+    """Путь к стору профилей моделей. Как cache_dir: только write-пути его создают."""
+    return cache_dir() / "providers.json"
+
+
+def load_providers() -> dict[str, dict]:
+    """Профили из providers.json; при первом чтении сеет local-embed/local-rerank из env."""
+    f = providers_path()
+    if f.exists():
+        return json.loads(f.read_text(encoding="utf-8"))
+    prov = {
+        "local-embed": {
+            "id": "local-embed",
+            "type": "embed",
+            "url": os.environ.get(
+                "PROJECT_SEARCH_EMBED_URL", "http://127.0.0.1:8086/v1/embeddings"
+            ),
+            "model": "",
+            "api_key_env": "",
+            "timeout": 120,
+        },
+        # env «0»/пусто сеет профиль всё равно: выключение — семантика provider_for
+        "local-rerank": {
+            "id": "local-rerank",
+            "type": "rerank",
+            "url": os.environ.get(
+                "PROJECT_SEARCH_RERANK_URL", "http://127.0.0.1:8087/v1/rerank"
+            ),
+            "model": "",
+            "api_key_env": "",
+            "timeout": 10,
+        },
+    }
+    save_providers(prov)
+    return prov
+
+
+def save_providers(prov: dict[str, dict]) -> None:
+    f = _ensure_cache_dir() / "providers.json"
+    # как save_registry: уникальный tmp + атомарный replace, битый файл не остаётся
+    fd, tmp = tempfile.mkstemp(dir=f.parent, prefix=f.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
+            h.write(json.dumps(prov, ensure_ascii=False, indent=1))
+        os.replace(tmp, f)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def add_provider(pid, type, url, model="", api_key_env="", timeout=None) -> dict:
+    """Профиль в сторе. Секрет не принимается: только имя env-переменной api_key_env."""
+    if type not in ("embed", "rerank"):
+        raise SystemExit(
+            f"Неизвестный тип провайдера: {type}. Допустимы: embed, rerank"
+        )
+    if not pid:
+        raise SystemExit("Нужен id провайдера")
+    if not url:
+        raise SystemExit("Нужен url провайдера")
+    p = {
+        "id": pid,
+        "type": type,
+        "url": url,
+        "model": model,
+        "api_key_env": api_key_env,
+        "timeout": timeout if timeout is not None else (120 if type == "embed" else 10),
+    }
+    # тот же lock, что у реестра: оба стора живут в одном кеше, писатель один
+    with _registry_lock():
+        prov = load_providers()
+        prov[pid] = p
+        save_providers(prov)
+    return p
+
+
+def remove_provider(pid) -> None:
+    with _registry_lock():
+        prov = load_providers()
+        if pid not in prov:
+            raise SystemExit(
+                f"Провайдер '{pid}' не найден. Доступны: "
+                f"{', '.join(sorted(prov)) or '(нет)'}"
+            )
+        del prov[pid]
+        save_providers(prov)
+
+
+def provider_secret(p: dict) -> str:
+    """Значение ключа из env по имени api_key_env; пустое api_key_env — без ключа.
+    Значение не логируется и не попадает в тексты ошибок — только имя переменной."""
+    var = p.get("api_key_env", "")
+    if not var:
+        return ""
+    val = os.environ.get(var, "")
+    if not val:
+        raise RuntimeError(
+            f"нет ключа провайдера '{p.get('id', '')}': переменная окружения {var} не задана"
+        )
+    return val
+
+
+def provider_for(cfg: dict, kind: str) -> dict | None:
+    """Профиль транспорта для вида: явный cfg['models'][kind] (rerank «»/'0' — выкл),
+    иначе дефолт вида; неизвестный id — RuntimeError, без молчаливой подмены.
+    Дефолт синтезируется из env-глобалей, без чтения стора: status и чтение индекса
+    остаются read-only и не создают providers.json."""
+    if kind not in ("embed", "rerank"):
+        raise RuntimeError(f"неизвестный вид транспорта: {kind}")
+    sel = (cfg.get("models") or {}).get(kind)
+    if kind == "rerank" and sel in ("", "0"):
+        return None
+    if sel:
+        prov = load_providers()
+        if sel not in prov:
+            raise RuntimeError(
+                f"неизвестный профиль '{sel}'. Доступны: "
+                f"{', '.join(sorted(prov)) or '(нет)'}"
+            )
+        p = prov[sel]
+        if p["type"] != kind:
+            raise RuntimeError(
+                f"профиль '{sel}' имеет тип '{p['type']}', а нужен '{kind}'"
+            )
+        return p
+    if kind == "rerank":
+        if RERANK_URL in ("", "0"):  # env «0»/пусто = реранкер выключен по умолчанию
+            return None
+        url = RERANK_URL
+    else:
+        url = EMBED_URL
+    return {
+        "id": "local-embed" if kind == "embed" else "local-rerank",
+        "type": kind,
+        "url": url,
+        "model": "",
+        "api_key_env": "",
+        "timeout": 120 if kind == "embed" else 10,
+    }
+
+
 def default_config(pid: str, root: str, kinds: list[str]) -> dict:
     cfg = {"id": pid, "root": os.path.realpath(root)}
     for kind in kinds:
@@ -476,22 +617,37 @@ class EmbedDown(Exception):
     pass
 
 
-def embed(texts, shrink=3):
-    req = urllib.request.Request(
-        EMBED_URL,
-        json.dumps({"input": texts}).encode(),
-        {"content-type": "application/json"},
+def _embed_down(profile) -> str:
+    if profile is None:
+        return EMBED_DOWN
+    return (
+        f"Сервер эмбеддингов не отвечает (профиль {profile['id']}, {profile['url']}). "
+        "Запусти сервер эмбеддингов и повтори."
     )
+
+
+def embed(texts, profile=None, *, shrink=3):
+    url = profile["url"] if profile else EMBED_URL
+    timeout = (profile.get("timeout") or 120) if profile else 120
+    body = {"input": texts}
+    if profile and profile.get("model"):
+        body["model"] = profile["model"]
+    headers = {"content-type": "application/json"}
+    if profile and (secret := provider_secret(profile)):
+        headers["Authorization"] = f"Bearer {secret}"
+    req = urllib.request.Request(url, json.dumps(body).encode(), headers)
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.load(r)["data"]
     except urllib.error.HTTPError as e:
         msg = e.read().decode("utf-8", "replace")
         if "too large" in msg and shrink:
-            return embed([t[: len(t) * 2 // 3] for t in texts], shrink - 1)
+            return embed(
+                [t[: len(t) * 2 // 3] for t in texts], profile, shrink=shrink - 1
+            )
         raise RuntimeError(f"сервер эмбеддингов вернул {e.code}: {msg[:200]}") from e
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-        raise EmbedDown(EMBED_DOWN) from e
+        raise EmbedDown(_embed_down(profile)) from e
     # ответ должен содержать ровно один вектор на вход с индексами 0..n-1:
     # иначе zip() ниже молча теряет чанки, а сохранённый mtime пропустит файл в следующий раз
     if sorted(d.get("index", -1) for d in data) != list(range(len(texts))):
@@ -521,18 +677,28 @@ def embed(texts, shrink=3):
 
 
 _model = None
+_model_url = ""
 
 
-def model_id():
-    global _model
-    if _model is None:
+def model_id(profile=None):
+    """id модели: явная model профиля — без сети; иначе GET /models у url (кэш по url)."""
+    global _model, _model_url
+    if profile and profile.get("model"):
+        return profile["model"]
+    base = profile["url"] if profile else EMBED_URL
+    url = base.rsplit("/embeddings", 1)[0] + "/models"
+    if _model is None or _model_url != url:
+        headers = {}
+        if profile and (secret := provider_secret(profile)):
+            headers["Authorization"] = f"Bearer {secret}"
         try:
             with urllib.request.urlopen(
-                EMBED_URL.rsplit("/embeddings", 1)[0] + "/models", timeout=5
+                urllib.request.Request(url, headers=headers), timeout=5
             ) as r:
                 _model = json.load(r)["data"][0]["id"]
         except Exception as e:
-            raise EmbedDown(EMBED_DOWN) from e
+            raise EmbedDown(_embed_down(profile)) from e
+        _model_url = url
     return _model
 
 
@@ -541,8 +707,18 @@ def embed_prefix(kind: str) -> str:
 
 
 def db_path(cfg: dict) -> Path:
-    # id в ключе: разные проекты с одним root (напр. код и wiki) получают свои индексы
-    key = os.path.realpath(cfg["root"]) + "\0" + model_id() + "\0" + cfg["id"]
+    # id в ключе: разные проекты с одним root (напр. код и wiki) получают свои индексы;
+    # профиль эмбеддингов + его модель — смена профиля даёт новый индекс, старый остаётся
+    ep = provider_for(cfg, "embed")
+    key = (
+        os.path.realpath(cfg["root"])
+        + "\0"
+        + ep["id"]
+        + "\0"
+        + model_id(ep)
+        + "\0"
+        + cfg["id"]
+    )
     return cache_dir() / (hashlib.sha1(key.encode()).hexdigest()[:12] + ".db")
 
 
@@ -681,6 +857,7 @@ def update(
     with _index_lock(
         cfg
     ):  # сериализация: discovery → commit не переплетается с другим писателем
+        ep = provider_for(cfg, "embed")  # профиль один на весь update
         db = db_for(cfg)
         state = {"done": 0, "total": 0, "error": None}
 
@@ -721,7 +898,8 @@ def update(
                         [
                             prefix + f"title: {head or f} | text: {body}"
                             for _, _, head, body in part
-                        ]
+                        ],
+                        ep,
                     )
                     if len(vecs) != len(
                         part
@@ -779,17 +957,29 @@ def update(
 # --- поиск: вектор + FTS, слияние видов, реранк, вывод (адаптировано из textsearch/codesearch) ---
 
 
-def rerank(query: str, docs: list[str]):
+def rerank(query: str, docs: list[str], profile=None):
     """Порядок индексов docs по релевантности или None (выключен/битый ответ — молча)."""
-    if not RERANK_URL or RERANK_URL == "0" or not docs:
+    if not docs:
         return None
+    if profile is None:
+        if not RERANK_URL or RERANK_URL == "0":
+            return None
+        url, timeout = RERANK_URL, 10
+    else:
+        url, timeout = profile["url"], profile.get("timeout") or 10
+    headers = {"content-type": "application/json"}
+    try:
+        if profile and (secret := provider_secret(profile)):
+            headers["Authorization"] = f"Bearer {secret}"
+    except RuntimeError:
+        return None  # нет ключа — реранкер молча выключен, поиск не роняем
     req = urllib.request.Request(
-        RERANK_URL,
+        url,
         json.dumps({"query": query, "documents": docs}).encode(),
-        {"content-type": "application/json"},
+        headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             results = json.load(r)["results"]
         scores = [x["relevance_score"] for x in results]
         order = [
@@ -938,7 +1128,9 @@ class Index:
         if not rows:
             return notes, []
         prefix = embed_prefix(kind) if kind != "auto" else "task: search result | "
-        scores = mat @ embed([f"{prefix}query: {query}"])[0]
+        scores = (
+            mat @ embed([f"{prefix}query: {query}"], provider_for(self.cfg, "embed"))[0]
+        )
         order = np.argsort(-scores)
         in_rows = {r[1] for r in rows}
         kinds = [kind] if kind != "auto" else [x for x in KINDS if x in in_rows]
@@ -954,6 +1146,7 @@ class Index:
         new = rerank(
             query,
             [f"{rows[i][4] or rows[i][0]}\n{rows[i][5][:RERANK_CHARS]}" for i in top],
+            provider_for(self.cfg, "rerank"),
         )
         if new is not None:
             ranked = [top[j] for j in new] + ranked[RERANK_N:]
@@ -996,9 +1189,13 @@ def stats(cfg: dict) -> dict:
         "updated": None,
         "stale": {"changed": 0, "gone": 0},
         "indexing": {"done": 0, "total": 0},
+        "models": {"embed": None, "rerank": None},  # id профилей, без секретов
         "error": None,
     }
     try:
+        s["models"]["embed"] = provider_for(cfg, "embed")["id"]
+        rp = provider_for(cfg, "rerank")
+        s["models"]["rerank"] = rp["id"] if rp else None
         s["files"]["total"] = len(list_files(cfg))
         db = db_for(cfg, readonly=True)
         if db is None:
@@ -1161,17 +1358,20 @@ def make_server(port: int = 8765) -> ThreadingHTTPServer:
 
 
 def status(cfg: dict) -> None:
-    """Печатает состояние индекса и серверов. Сбой model lookup (нельзя вычислить имя
-    индекса) бросает EmbedDown в конце (main: сообщение, rc 1); падение ping при известной
-    модели — только строка «эмбеддинги», rc 0. Реранкер печатается всегда.
-    Открывает индекс только для чтения (mode=ro): не создаёт cache_dir и БД."""
+    """Печатает состояние индекса, серверов и id активных профилей (без секретов).
+    Сбой model lookup (нельзя вычислить имя индекса) бросает EmbedDown в конце
+    (main: сообщение, rc 1); падение ping при известной модели — только строка
+    «эмбеддинги», rc 0. Реранкер печатается всегда.
+    Открывает индекс только для чтения (mode=ro): не создаёт cache_dir, БД
+    и providers.json."""
     down: EmbedDown | None = None
     db = None
     idx = files = kinds = when = stale = embs = "—"
+    ep = provider_for(cfg, "embed")  # дефолт синтезируется из env, без записи стора
     try:
         db = db_for(cfg, readonly=True)  # нет файла -> None, без mkdir
     except EmbedDown as e:
-        embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+        embs = f"{ep['url']} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
         down = e
     if db is not None:
         try:
@@ -1198,23 +1398,29 @@ def status(cfg: dict) -> None:
             stale = f"изменённых {len(changed)}, удалённых {len(gone)}"
         finally:
             db.close()
-    if down is None:  # модель известна: ping; недоступен -> строка, но rc 0
+    if down is None:  # модель известна: ping; недоступен/мисконфиг -> строка, rc 0
         try:
-            embed(["ping"])
-            embs = f"{EMBED_URL} ({model_id()}) — работает"
+            embed(["ping"], ep)
+            embs = f"{ep['url']} ({model_id(ep)}) — работает (профиль: {ep['id']})"
         except EmbedDown:
             embs = (
-                f"{EMBED_URL} ({model_id()}) — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+                f"{ep['url']} ({model_id(ep)}) — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов "
+                f"(профиль: {ep['id']})"
             )
-    rr = (
-        "отключён"
-        if RERANK_URL in ("", "0")
-        else (
+        except RuntimeError as e:  # нет env-ключа и т.п.: строка, а не traceback
+            embs = f"{ep['url']} — {e} (профиль: {ep['id']})"
+    rp = provider_for(cfg, "rerank")
+    if rp is None:
+        rr = "отключён"
+        rurl = RERANK_URL if RERANK_URL in ("", "0") else "—"
+        rpid = "—"
+    else:
+        rurl, rpid = rp["url"], rp["id"]
+        rr = (
             "работает"
-            if rerank("ping", ["ping"]) is not None
+            if rerank("ping", ["ping"], rp) is not None
             else "НЕ ОТВЕЧАЕТ, запусти сервер реранкера"
         )
-    )
     print(
         f"проект:      {cfg['id']} — {cfg['root']}\n"
         f"индекс:      {idx}\n"
@@ -1223,7 +1429,7 @@ def status(cfg: dict) -> None:
         f"обновлён:    {when}\n"
         f"устарело:    {stale}\n"
         f"эмбеддинги:  {embs}\n"
-        f"реранкер:    {RERANK_URL} — {rr}"
+        f"реранкер:    {rurl} — {rr} (профиль: {rpid})"
     )
     if down is not None:
         raise down
@@ -1251,14 +1457,14 @@ def selftest() -> None:
     old_home = os.environ.get("PROJECT_SEARCH_HOME")
     try:
 
-        def _e(texts):
-            a = np.array(
+        def _e(texts, *args, **kw):
+            v = np.array(
                 [[1.0, 0.0] if "| query:" in t else [1.0, 0.0] for t in texts],
                 dtype=np.float32,
             )
-            return a / np.linalg.norm(a, axis=1, keepdims=True)
+            return v / np.linalg.norm(v, axis=1, keepdims=True)
 
-        globals()["embed"], globals()["model_id"] = _e, lambda: "fake"
+        globals()["embed"], globals()["model_id"] = _e, lambda *a, **k: "fake"
         with tempfile.TemporaryDirectory() as td:
             os.environ["PROJECT_SEARCH_HOME"] = td
             root = os.path.join(td, "proj")

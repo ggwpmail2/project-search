@@ -40,11 +40,13 @@ def test_stats_shape_without_index(project):
         "updated",
         "stale",
         "indexing",
+        "models",
         "error",
     }
     assert s["files"] == {"total": 1, "indexed": 0, "by_kind": {}}
     assert s["indexing"] == {"done": 0, "total": 0}
     assert s["updated"] is None and s["error"] is None
+    assert s["models"] == {"embed": "local-embed", "rerank": None}
     assert s["db"] is None and not ps.db_path(project).exists()
 
 
