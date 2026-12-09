@@ -54,14 +54,15 @@ def test_add_kind_default_and_repeat(tmp_path, monkeypatch):
                 "--root",
                 str(root),
                 "--kind",
-                "code",
+                "text",
                 "--kind",
                 "wiki",
             ]
         )
         == 0
     )
-    assert set(ps.KINDS) & set(ps.load_registry()["b"]) == {"code", "wiki"}
+    # явные --kind заменяют дефолт: code не подмешивается к text/wiki проектам
+    assert set(ps.KINDS) & set(ps.load_registry()["b"]) == {"text", "wiki"}
     # append+shared-default не должен протекать между вызовами main()
     assert ps.main(["add", "--id", "c", "--root", str(root)]) == 0
     assert set(ps.KINDS) & set(ps.load_registry()["c"]) == {"code"}
@@ -69,6 +70,36 @@ def test_add_kind_default_and_repeat(tmp_path, monkeypatch):
 
 def _down(texts):
     raise ps.EmbedDown(ps.EMBED_DOWN)
+
+
+def _down_model():
+    raise ps.EmbedDown(ps.EMBED_DOWN)
+
+
+def test_status_embed_down_reports_rerank_and_rc1(
+    tmp_path, monkeypatch, capsys, fake_model
+):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "p"
+    root.mkdir()
+    (root / "a.md").write_text("# Глава\n" + "текст " * 300, encoding="utf-8")
+    assert ps.main(["add", "--id", "p", "--root", str(root), "--kind", "text"]) == 0
+    assert ps.main(["index", "p"]) == 0  # индекс наполняется на fake-эмбеддингах
+    monkeypatch.setattr(ps, "embed", _down)
+    monkeypatch.setattr(ps, "model_id", _down_model)
+    rc = ps.main(["status", "p"])
+    assert rc == 1
+    out, err = capsys.readouterr()
+    assert "реранкер:    0 — отключён" in out and "эмбеддинги" in out
+    assert "не отвечает" in err
+    # индекс (путь = хэш модели) недоступен — строки индекса печатаются как "—"
+    assert "индекс:      —" in out
+    # известный модельный кеш: индекс виден, реранкер всё равно печатается
+    monkeypatch.setattr(ps, "model_id", lambda: "fake")
+    rc = ps.main(["status", "p"])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "реранкер:    0 — отключён" in out and "файлов:      1 из" in out
 
 
 def test_embed_down_returns_1(tmp_path, monkeypatch, capsys, fake_model):

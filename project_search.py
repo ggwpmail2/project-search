@@ -803,51 +803,66 @@ def fmt(notes: list[str], hits: list[tuple]) -> str:
 
 
 def status(cfg: dict) -> None:
-    db = db_for(cfg)
+    """Печатает состояние индекса и серверов; недоступный эмбеддинг не скрывает
+    реранкер, а в конце бросает EmbedDown (main печатает сообщение, rc 1)."""
+    down: EmbedDown | None = None
+    db = None
+    idx = files = kinds = when = stale = embs = "—"
     try:
-        files, chunks_n = db.execute(
+        db = db_for(cfg)  # db_path -> model_id(): без сервера индекс не открыть
+        files_n, chunks_n = db.execute(
             "select (select count(*) from files), (select count(*) from chunks)"
         ).fetchone()
         upd = db.execute("select v from meta where k='updated'").fetchone()
-        kinds = db.execute(
+        kinds_rows = db.execute(
             "select kind, count(distinct path), count(*) from chunks group by kind"
         ).fetchall()
         changed, gone, current = changes(cfg, db)
-        try:
-            embed(["ping"])
-            alive = "работает"
-        except EmbedDown:
-            alive = "НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
-        rr = (
-            "отключён"
-            if RERANK_URL in ("", "0")
-            else (
-                "работает"
-                if rerank("ping", ["ping"]) is not None
-                else "НЕ ОТВЕЧАЕТ, запусти сервер реранкера"
-            )
+        path = db_path(cfg)
+        idx = f"{path} ({os.path.getsize(path) / 2**20:.0f} МБ)"
+        files = f"{files_n} из {len(current)}, кусков {chunks_n}"
+        kinds = (
+            "; ".join(f"{k}: {f} файлов, {c} кусков" for k, f, c in kinds_rows) or "—"
         )
         when = (
             time.strftime("%Y-%m-%d %H:%M", time.localtime(float(upd[0])))
             if upd
             else "никогда"
         )
-        path = db_path(cfg)
-        kinds_line = (
-            "; ".join(f"{k}: {f} файлов, {c} кусков" for k, f, c in kinds) or "—"
-        )
-        print(
-            f"проект:      {cfg['id']} — {cfg['root']}\n"
-            f"индекс:      {path} ({os.path.getsize(path) / 2**20:.0f} МБ)\n"
-            f"файлов:      {files} из {len(current)}, кусков {chunks_n}\n"
-            f"по видам:    {kinds_line}\n"
-            f"обновлён:    {when}\n"
-            f"устарело:    изменённых {len(changed)}, удалённых {len(gone)}\n"
-            f"эмбеддинги:  {EMBED_URL} ({model_id()}) — {alive}\n"
-            f"реранкер:    {RERANK_URL} — {rr}"
-        )
+        stale = f"изменённых {len(changed)}, удалённых {len(gone)}"
+        try:
+            embed(["ping"])
+            embs = f"{EMBED_URL} ({model_id()}) — работает"
+        except EmbedDown as e:
+            embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+            down = e
+    except EmbedDown as e:
+        embs = f"{EMBED_URL} — НЕ ОТВЕЧАЕТ, запусти сервер эмбеддингов"
+        down = e
     finally:
-        db.close()
+        if db is not None:
+            db.close()
+    rr = (
+        "отключён"
+        if RERANK_URL in ("", "0")
+        else (
+            "работает"
+            if rerank("ping", ["ping"]) is not None
+            else "НЕ ОТВЕЧАЕТ, запусти сервер реранкера"
+        )
+    )
+    print(
+        f"проект:      {cfg['id']} — {cfg['root']}\n"
+        f"индекс:      {idx}\n"
+        f"файлов:      {files}\n"
+        f"по видам:    {kinds}\n"
+        f"обновлён:    {when}\n"
+        f"устарело:    {stale}\n"
+        f"эмбеддинги:  {embs}\n"
+        f"реранкер:    {RERANK_URL} — {rr}"
+    )
+    if down is not None:
+        raise down
 
 
 def selftest() -> None:
