@@ -22,10 +22,11 @@
   просмотр соседей и переход к записям узла). Живая приёмка на `kniga` и `mixed`:
   API проверен через `curl`, панель — в headless Chrome.
 - **Этап 5**: пакет `project-search` с лицензией MIT, README с установкой,
-  сценариями и миграцией с `codesearch`/`textsearch`. Добавлен workflow CI
-  с тестами и сборкой; на GitHub он ещё не запускался и ждёт push.
-  Wheel принят локально: `METADATA` без домашних путей; CLI, веб-панель,
-  `/api/graph` и MCP `initialize` работают из установленного пакета.
+  сценариями и миграцией с `codesearch`/`textsearch`. Workflow CI (pytest и
+  сборка) прошёл на GitHub. Wheel принят локально: `METADATA` без домашних
+  путей; CLI, веб-панель, `/api/graph` и MCP `initialize` работают из
+  установленного пакета. Опубликовано в `origin/main`; установка из README
+  проверена (`uv tool install` с GitHub).
 
 ## Важно перед работой
 
@@ -63,8 +64,7 @@
 
 ## Дальше
 
-1. Публикация на GitHub (push и тег) — после явного подтверждения.
-2. После push проверить команду установки из README:
-   `uv tool install "project-search @ git+https://github.com/ggwpmail2/project-search"`.
-   Пока в `origin/main` нет `[build-system]` и `[project.scripts]`,
-   эта команда не установит бинарь `project-search`.
+1. Дополнительная приёмка: Windows, реальный облачный провайдер,
+   Claude Desktop с ключом (`${CLOUD_KEY}` может не раскрыться — есть
+   запасной вариант через скрипт из README).
+2. PyPI и `.mcpb` — по желанию, после стабилизации имени/API.
