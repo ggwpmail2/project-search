@@ -153,3 +153,69 @@ def test_graph_empty_without_index(project, monkeypatch):
     monkeypatch.setattr(ps, "model_id", offline)
     assert ps.graph(project) == {"type": "wiki", "nodes": [], "edges": []}
     assert not ps.cache_dir().exists()
+
+
+def test_code_graph_imports(tmp_path, monkeypatch, fake_model):
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {
+            "a.py": "import b\nfrom pkg.c import x\nimport nope\n",
+            "b.py": "x = 1\n",
+            "pkg/c.py": "y = 2\n",
+            "app.js": "const d = require('./d');\nimport e from './e.js';\n",
+            "d.js": "module.exports = 1;\n",
+            "e.js": "export default 2;\n",
+            "f.php": "<?php require 'inc.php'; use Pkg\\G;",
+            "inc.php": "<?php\n",
+            "Pkg/G.php": "<?php\n",
+        },
+        kinds=("code",),
+    )
+    g = ps.graph(cfg, "code")
+    pairs = {(e["source"], e["target"]) for e in g["edges"]}
+    assert ("a.py", "b.py") in pairs
+    assert ("a.py", "pkg/c.py") in pairs
+    assert ("app.js", "d.js") in pairs and ("app.js", "e.js") in pairs
+    assert ("f.php", "inc.php") in pairs and ("f.php", "Pkg/G.php") in pairs
+    assert not any(t == "nope.py" for _, t in pairs)
+
+
+def test_code_graph_resolves_index_paths_without_guessing(
+    tmp_path, monkeypatch, fake_model
+):
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {
+            "ui/app.ts": (
+                "// padding\n" * 31
+                + 'import view from "./view";\n'
+                + 'const helper = require("../lib/helper");\n'
+                + 'const ambiguous = require("module");\n'
+                + "// padding\n" * 10
+            ),
+            "ui/view/index.js": "export default 1;\n",
+            "ui/widget.vue": "<script>\nimport helper from '../lib/helper';\n</script>",
+            "lib/helper.ts": "export default 1;\n",
+            "module.ts": "export default 1;\n",
+            "lib/module.ts": "export default 2;\n",
+            "main.go": 'package main\nimport "example.com/lib"\nimport (\n "local/util"\n)\n',
+            "go/example.com/lib.go": "package lib\n",
+            "go/local/util.go": "package util\n",
+        },
+        kinds=("code",),
+    )
+
+    graph = ps.graph(cfg, "code")
+
+    assert graph["type"] == "code"
+    assert {
+        (edge["source"], edge["target"]): edge["weight"] for edge in graph["edges"]
+    } == {
+        ("ui/app.ts", "ui/view/index.js"): 1,
+        ("ui/app.ts", "lib/helper.ts"): 1,
+        ("ui/widget.vue", "lib/helper.ts"): 1,
+        ("main.go", "go/example.com/lib.go"): 1,
+        ("main.go", "go/local/util.go"): 1,
+    }

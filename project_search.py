@@ -1707,12 +1707,39 @@ def records_page(
 _WIKI_LINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
 _MD_LINK = re.compile(r"\]\(([^)\s]+\.md)(?:#[^)]*)?\)")
 
+# shortcut: шаблоны распознают распространённые формы, полный синтаксис потребует парсеров языков.
+_JS_IMPORTS = (
+    re.compile(r"""\brequire\(\s*['"]([^'"\n]+)['"]\s*\)""", re.MULTILINE),
+    re.compile(r"""\bimport\s+[\w$*,{}\s]+\bfrom\s+['"]([^'"\n]+)['"]""", re.MULTILINE),
+)
+CODE_IMPORTS = {
+    ".py": (
+        re.compile(r"^[ \t]*import[ \t]+([\w.]+)", re.MULTILINE),
+        re.compile(r"^[ \t]*from[ \t]+([\w.]+)[ \t]+import\b", re.MULTILINE),
+    ),
+    ".js": _JS_IMPORTS,
+    ".ts": _JS_IMPORTS,
+    ".vue": _JS_IMPORTS,
+    ".php": (
+        re.compile(
+            r"""\b(?:require|include)(?:_once)?\s*\(?\s*['"]([^'"\n]+)['"]""",
+            re.MULTILINE,
+        ),
+        re.compile(r"(?:^|[;{]|<\?php)\s*use\s+([\w\\]+)", re.MULTILINE),
+    ),
+    ".go": (
+        re.compile(
+            r'^[ \t]*(?:import[ \t]+(?:(?:\w+|\.)[ \t]+)?)?"([^"\n]+)"', re.MULTILINE
+        ),
+    ),
+}
+
 
 def _graph_files(db) -> dict[str, str]:
     return dict(db.execute("select path, kind from files"))
 
 
-def _md_suffixes(files):
+def _graph_suffixes(files):
     suffixes = {}
     for path in files:
         suffix = path
@@ -1759,7 +1786,7 @@ def _limit_graph(pair, files) -> tuple[list[dict], list[dict]]:
     return nodes, edges
 
 
-def _md_chunks(db, path):
+def _graph_chunks(db, path):
     rows = db.execute(
         "select l1, l2, body from chunks where path=? and l1 > 0 order by l1, l2",
         (path,),
@@ -1787,10 +1814,10 @@ def _md_chunks(db, path):
 
 def _wiki_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
     markdown = {path: kind for path, kind in files.items() if path.endswith(".md")}
-    suffixes = _md_suffixes(markdown)
+    suffixes = _graph_suffixes(markdown)
     pair = {}
     for src in markdown:
-        for body, covered in _md_chunks(db, src):
+        for body, covered in _graph_chunks(db, src):
             for match in chain(_WIKI_LINK.finditer(body), _MD_LINK.finditer(body)):
                 if match.end() <= covered:
                     continue
@@ -1800,12 +1827,66 @@ def _wiki_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
     return _limit_graph(pair, markdown)
 
 
+def _resolve_code(spec, src, files, suffixes):
+    if not spec:
+        return None
+    if spec.startswith(("./", "../")):
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(src), spec))
+        candidates = (
+            path,
+            path + ".py",
+            path + ".js",
+            path + ".ts",
+            path + ".vue",
+            path + "index.js",
+            path + "/index.js",
+        )
+        matches = [candidate for candidate in candidates if candidate in files]
+    else:
+        ext = posixpath.splitext(src)[1]
+        if ext == ".py":
+            candidates = (spec.replace(".", "/") + ext,)
+        elif ext == ".php":
+            path = spec.replace("\\", "/").lstrip("/")
+            candidates = (path.removesuffix(ext) + ext,)
+        elif ext == ".go":
+            candidates = (spec + ext,)
+        else:
+            candidates = (spec, spec + ext)
+        matches = [
+            suffixes[candidate] for candidate in candidates if candidate in suffixes
+        ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _code_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    suffixes = _graph_suffixes(files)
+    pair = {}
+    for src in files:
+        patterns = CODE_IMPORTS.get(posixpath.splitext(src)[1])
+        if patterns is None:
+            continue
+        for body, covered in _graph_chunks(db, src):
+            matches = chain.from_iterable(
+                pattern.finditer(body) for pattern in patterns
+            )
+            for match in matches:
+                if match.end() <= covered:
+                    continue
+                dst = _resolve_code(match[1], src, files, suffixes)
+                if dst is not None:
+                    pair[src, dst] = pair.get((src, dst), 0) + 1
+    return _limit_graph(pair, files)
+
+
 def graph(cfg: dict | None, type: str = "wiki") -> dict:
     empty = {"type": type, "nodes": [], "edges": []}
     if cfg is None:
         return empty
     if type == "wiki":
         build = _wiki_graph
+    elif type == "code":
+        build = _code_graph
     else:
         return empty
     if not _has_index(cfg):
