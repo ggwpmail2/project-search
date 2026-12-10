@@ -239,3 +239,51 @@ def test_code_graph_keeps_unique_candidate_with_ambiguous_suffix(
     assert ps.graph(cfg, "code")["edges"] == [
         {"source": "app.js", "target": "lib/helper.js", "weight": 1}
     ]
+
+
+def test_entity_graph_filters_noise(tmp_path, monkeypatch, fake_model):
+    line = (
+        "Иван Петров пришёл. Анна Иванова ждала. "
+        "Иван Петров и Анна Иванова говорили. Это текст был скучным.\n"
+    )
+    cfg = _index_files(
+        tmp_path, monkeypatch, {"kniga.txt": "# Глава 1\n" + line * 40}, kinds=("text",)
+    )
+
+    graph = ps.graph(cfg, "text")
+
+    ids = {node["id"] for node in graph["nodes"]}
+    assert {"иван", "петров", "анн"} <= ids
+    assert "текст" not in ids
+    pairs = {(edge["source"], edge["target"]) for edge in graph["edges"]}
+    assert any({"иван", "анн"} == {a, b} for a, b in pairs)
+    node = next(node for node in graph["nodes"] if node["id"] == "иван")
+    assert node["label"] == "Иван"
+    assert node["file"] == "kniga.txt" and node["kind"] == "text"
+
+
+def test_entity_graph_counts_wiki_pairs_once_per_chunk(
+    tmp_path, monkeypatch, fake_model
+):
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {
+            "a.md": "Иван. Лев. Лев.",
+            "b.md": "Иваном. " * 5 + "Лев. Лев. Клара. Клара. Клара. Клара. Михаил.",
+            "main.py": "# Глеб. Глеб. Глеб. Глеб.",
+        },
+        kinds=("wiki", "code"),
+    )
+
+    graph = ps.graph(cfg, "text")
+
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert set(nodes) == {"иван", "лев", "клар"}
+    assert nodes["иван"] == {
+        "id": "иван",
+        "label": "Иван",
+        "file": "b.md",
+        "kind": "text",
+    }
+    assert graph["edges"] == [{"source": "иван", "target": "лев", "weight": 2}]

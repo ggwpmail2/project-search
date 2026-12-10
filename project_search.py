@@ -21,8 +21,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from itertools import chain
+from itertools import chain, combinations
 from pathlib import Path
 
 import numpy as np
@@ -1734,6 +1735,19 @@ CODE_IMPORTS = {
     ),
 }
 
+ENTITY_WORD = re.compile(r"[А-ЯЁA-Z][а-яёa-z]+")
+ENTITY_LOWER = re.compile(r"(?<![А-ЯЁа-яёA-Za-z])[а-яё]+")
+# «ов»/«ев» оставляем в основе фамилии: Петров и Петрова дают один ключ.
+ENTITY_ENDINGS = sorted(
+    "а я у ю ы и е ой ей ом ем ою ею ам ям ами ями ах ях".split(),
+    key=len,
+    reverse=True,
+)
+SENT_END = '.!?…—–-«"(:'
+MIN_MENTIONS = 4
+MIN_EDGE = 2
+MAX_NODES = 90
+
 
 def _graph_files(db) -> dict[str, str]:
     return dict(db.execute("select path, kind from files"))
@@ -1881,6 +1895,85 @@ def _code_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
     return _limit_graph(pair, files)
 
 
+def _entity_key(word):
+    word = word.lower().replace("ё", "е")
+    for ending in ENTITY_ENDINGS:
+        if word.endswith(ending) and len(word) - len(ending) >= 2:
+            return word[: -len(ending)]
+    return word
+
+
+def _entity_scan(body):
+    forms, mid, low = defaultdict(Counter), Counter(), Counter()
+    for line in body.splitlines():
+        for match in ENTITY_WORD.finditer(line):
+            word = match[0]
+            key = _entity_key(word)
+            forms[key][word] += 1
+            before = line[: match.start()].rstrip()
+            if before and before[-1] not in SENT_END:
+                mid[key] += 1
+        low.update(_entity_key(word) for word in ENTITY_LOWER.findall(line))
+    return forms, mid, low
+
+
+def _entity_label(forms, key):
+    ranked = forms.most_common()
+    return next((word for word, _ in ranked if word.lower() == key), ranked[0][0])
+
+
+def _entity_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    forms, mid, low = defaultdict(Counter), Counter(), Counter()
+    blocks = []
+    for path, body in db.execute(
+        "select path, body from chunks where kind in ('text', 'wiki')"
+    ):
+        if path not in files:
+            continue
+        found, block_mid, block_low = _entity_scan(body)
+        mid.update(block_mid)
+        low.update(block_low)
+        counts = {}
+        for key, variants in found.items():
+            forms[key].update(variants)
+            counts[key] = sum(variants.values())
+        blocks.append((path, counts))
+
+    total = {key: sum(variants.values()) for key, variants in forms.items()}
+    names = sorted(
+        (
+            key
+            for key, count in total.items()
+            if count >= MIN_MENTIONS and (mid[key] > max(low[key], 1) or low[key] == 0)
+        ),
+        key=lambda key: (-total[key], key),
+    )[:MAX_NODES]
+    keep = set(names)
+    mention_file, pairs = defaultdict(Counter), Counter()
+    for path, counts in blocks:
+        here = sorted(keep.intersection(counts))
+        for key in here:
+            mention_file[key][path] += counts[key]
+        pairs.update(combinations(here, 2))
+
+    nodes = [
+        {
+            "id": key,
+            "label": _entity_label(forms[key], key),
+            "file": max(mention_file[key], key=mention_file[key].get),
+            "kind": "text",
+        }
+        for key in names
+    ]
+    ranked = sorted(pairs.items(), key=lambda item: (-item[1], item[0]))
+    edges = [
+        {"source": source, "target": target, "weight": weight}
+        for (source, target), weight in ranked
+        if weight >= MIN_EDGE
+    ][:2000]
+    return nodes, edges
+
+
 def graph(cfg: dict | None, type: str = "wiki") -> dict:
     empty = {"type": type, "nodes": [], "edges": []}
     if cfg is None:
@@ -1889,6 +1982,8 @@ def graph(cfg: dict | None, type: str = "wiki") -> dict:
         build = _wiki_graph
     elif type == "code":
         build = _code_graph
+    elif type == "text":
+        build = _entity_graph
     else:
         return empty
     if not _has_index(cfg):
