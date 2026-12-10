@@ -556,7 +556,7 @@ def test_http_endpoints(project):
         gr = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph?project=p")
         assert "application/json" in gr.headers["content-type"]
         assert "charset=utf-8" in gr.headers["content-type"]
-        assert json.load(gr) == {"nodes": [], "edges": []}
+        assert json.load(gr) == {"type": "wiki", "nodes": [], "edges": []}
         r = urllib.request.urlopen(f"http://127.0.0.1:{port}/")
         assert r.status == 200 and "text/html" in r.headers["content-type"]
     finally:
@@ -797,18 +797,31 @@ def test_http_rejects_foreign_host(project):
         srv.server_close()
 
 
-def test_graph_without_project_returns_empty(project):
-    # панель шлёт /api/graph без project — обязана получить пустую форму 200, а не 400
-    ps.save_registry({"p": project})
-    srv = ps.make_server(0)
-    port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        r = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/graph")
-        assert r.status == 200 and json.load(r) == {"nodes": [], "edges": []}
-    finally:
-        srv.shutdown()
-        srv.server_close()
+def test_graph_without_project_returns_empty(api, project, monkeypatch):
+    root = Path(project["root"])
+    (root / "a.md").write_text("[[b]]", encoding="utf-8")
+    (root / "b.md").write_text("текст", encoding="utf-8")
+    ps.update(project)
+    monkeypatch.chdir(root)
+
+    status, graph = api("/api/graph?project=p")
+    assert status == 200 and graph["type"] == "wiki"
+    assert graph["edges"] == [{"source": "a.md", "target": "b.md", "weight": 1}]
+    assert api("/api/graph") == (200, {"type": "wiki", "nodes": [], "edges": []})
+
+
+def test_api_graph_type(api, project):
+    ps.update(project)
+    for graph_type in ("code", "text"):
+        status, graph = api(f"/api/graph?project=p&type={graph_type}")
+        assert status == 200 and graph["type"] == graph_type
+        assert set(graph) == {"type", "nodes", "edges"}
+    for graph_type in ("bad", ""):
+        assert api(f"/api/graph?project=p&type={graph_type}")[0] == 400
+    assert api("/api/graph?project=nope") == (
+        200,
+        {"type": "wiki", "nodes": [], "edges": []},
+    )
 
 
 def test_api_is_readonly(project):

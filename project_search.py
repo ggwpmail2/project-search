@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import os
+import posixpath
 import re
 import sqlite3
 import stat
@@ -21,6 +22,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -1702,8 +1704,87 @@ def records_page(
     }
 
 
-def graph(cfg: dict) -> dict:
-    return {"nodes": [], "edges": []}  # форма под граф связей с Этапа 4
+_WIKI_LINK = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
+_MD_LINK = re.compile(r"\]\(([^)\s]+\.md)(?:#[^)]*)?\)")
+
+
+def _graph_files(db) -> dict[str, str]:
+    return dict(db.execute("select path, kind from files"))
+
+
+def _resolve_md(target, src, files):
+    target = target.strip().replace("\\", "/").lstrip("/").removesuffix(".md")
+    if not target:
+        return None
+    candidate = (
+        target if "/" in target else posixpath.join(posixpath.dirname(src), target)
+    )
+    candidate = posixpath.normpath(candidate) + ".md"
+    if candidate in files:
+        return candidate
+    suffix = f"/{target}.md"
+    matches = [path for path in files if path.endswith(suffix) or path == suffix[1:]]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _limit_graph(pair, files) -> tuple[list[dict], list[dict]]:
+    degree = {}
+    for (source, target), weight in pair.items():
+        degree[source] = degree.get(source, 0) + weight
+        degree[target] = degree.get(target, 0) + weight
+    keep = set(sorted(degree, key=lambda path: (-degree[path], path))[:300])
+    ranked = sorted(pair.items(), key=lambda item: (-item[1], item[0]))
+    edges = [
+        {"source": source, "target": target, "weight": weight}
+        for (source, target), weight in ranked
+        if source in keep and target in keep
+    ][:2000]
+    nodes = [
+        {
+            "id": path,
+            "label": posixpath.splitext(posixpath.basename(path))[0],
+            "file": path,
+            "kind": files[path],
+        }
+        for path in sorted(keep)
+    ]
+    return nodes, edges
+
+
+def _wiki_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    markdown = {path: kind for path, kind in files.items() if path.endswith(".md")}
+    pair = {}
+    for src in markdown:
+        # shortcut: перекрытия чанков могут повторять ссылки, точный вес потребует учёта позиций.
+        for (body,) in db.execute("select body from chunks where path=?", (src,)):
+            for match in chain(_WIKI_LINK.finditer(body), _MD_LINK.finditer(body)):
+                dst = _resolve_md(match[1], src, markdown)
+                if dst and dst != src:
+                    pair[src, dst] = pair.get((src, dst), 0) + 1
+    return _limit_graph(pair, markdown)
+
+
+def graph(cfg: dict | None, type: str = "wiki") -> dict:
+    empty = {"type": type, "nodes": [], "edges": []}
+    if cfg is None:
+        return empty
+    if type == "wiki":
+        build = _wiki_graph
+    else:
+        return empty
+    if not _has_index(cfg):
+        return empty
+    profile = provider_for(cfg, "embed", seed=False)
+    idx = Index(cfg, readonly=True, profile=profile)
+    if idx.db is None:
+        return empty
+    try:
+        idx.db.execute("begin")  # файлы и чанки из одного снимка индекса
+        files = _graph_files(idx.db)
+        nodes, edges = build(idx.db, files)
+    finally:
+        idx.db.close()
+    return {"type": type, "nodes": nodes, "edges": edges}
 
 
 def _assigned_profile(cfg: dict, kind: str) -> str | None:
@@ -1844,7 +1925,9 @@ class _ApiHandler(BaseHTTPRequestHandler):
         hide_error_details = False
         try:
             u = urllib.parse.urlparse(self.path)
-            qs = urllib.parse.parse_qs(u.query)
+            qs = urllib.parse.parse_qs(
+                u.query, keep_blank_values=u.path == "/api/graph"
+            )
             hide_error_details = u.path in (
                 "/api/providers",
                 "/api/model",
@@ -1883,12 +1966,15 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 else:
                     self._json(page, no_store=True)
             elif u.path == "/api/graph":
+                graph_type = qs.get("type", ["wiki"])[0]
+                if graph_type not in KINDS:
+                    self._json({"error": "неизвестный тип графа"}, 400)
+                    return
                 try:
-                    self._json(graph(self._cfg(qs)))
+                    cfg = self._project(qs.get("project", [""])[0])
                 except SystemExit:
-                    self._json(
-                        graph(None)
-                    )  # без/неизвестного проекта — пустая форма (200)
+                    cfg = None
+                self._json(graph(cfg, graph_type))
             elif u.path == "/api/providers":
                 profiles, registry = load_providers(), load_registry()
                 self._json(
