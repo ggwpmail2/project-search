@@ -38,7 +38,7 @@ FTS-токенизатором и промптом эмбеддингов. Об�
 ```json
 {
   "id": "plitkamoscow",
-  "root": "/home/themaetak/dev/rubix/plitkamoscow",
+  "root": "/path/to/project",
   "code": {
     "exts": [".php", ".js", ".py"],
     "exclude": "(^|/)(vendor|node_modules)/"
