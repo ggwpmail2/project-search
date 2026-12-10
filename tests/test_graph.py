@@ -287,3 +287,26 @@ def test_entity_graph_counts_wiki_pairs_once_per_chunk(
         "kind": "text",
     }
     assert graph["edges"] == [{"source": "иван", "target": "лев", "weight": 2}]
+
+
+def test_entity_graph_filters_sentence_starts_using_lowercase_mentions(
+    tmp_path, monkeypatch, fake_model
+):
+    line = "Текст был скучным. Тут Иван встретил Анну.\n"
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {"kniga.txt": line * 6 + "В списке были иван и анна; этот текст скучен.\n"},
+        kinds=("text",),
+    )
+
+    ids = {node["id"] for node in ps.graph(cfg, "text")["nodes"]}
+
+    assert "текст" not in ids
+    assert {"иван", "анн"} <= ids
+
+
+def test_entity_key_preserves_surname_endings():
+    assert ps._entity_key("Петров") == ps._entity_key("Петрова") == "петров"
+    assert ps._entity_key("Иванов") != ps._entity_key("Иван")
+    assert ps._entity_key("Медведев") == ps._entity_key("Медведева") == "медведев"
