@@ -219,3 +219,23 @@ def test_code_graph_resolves_index_paths_without_guessing(
         ("main.go", "go/example.com/lib.go"): 1,
         ("main.go", "go/local/util.go"): 1,
     }
+
+
+def test_code_graph_keeps_unique_candidate_with_ambiguous_suffix(
+    tmp_path, monkeypatch, fake_model
+):
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {
+            "app.js": 'const helper = require("helper.js");',
+            "lib/helper.js": "module.exports = 1;",
+            "first/helper.js.js": "module.exports = 2;",
+            "second/helper.js.js": "module.exports = 3;",
+        },
+        kinds=("code",),
+    )
+
+    assert ps.graph(cfg, "code")["edges"] == [
+        {"source": "app.js", "target": "lib/helper.js", "weight": 1}
+    ]

@@ -1854,7 +1854,9 @@ def _resolve_code(spec, src, files, suffixes):
         else:
             candidates = (spec, spec + ext)
         matches = [
-            suffixes[candidate] for candidate in candidates if candidate in suffixes
+            suffixes[candidate]
+            for candidate in candidates
+            if suffixes.get(candidate) is not None
         ]
     return matches[0] if len(matches) == 1 else None
 
