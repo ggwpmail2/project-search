@@ -31,6 +31,33 @@ uv tool install --force --upgrade "project-search @ git+https://github.com/ggwpm
 uv tool uninstall project-search
 ```
 
+### Linux
+
+Если `uv` ещё не установлен:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Дальше — команды `uv tool install` выше. Исполняемый файл обычно лежит в
+`~/.local/bin/project-search`; если оболочка его не видит, добавьте каталог в
+`PATH` или выполните `uv tool update-shell`.
+
+### Windows
+
+Установите `uv` в PowerShell:
+
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+uv tool install "project-search @ git+https://github.com/ggwpmail2/project-search"
+where.exe project-search
+```
+
+`where.exe` покажет полный путь к `project-search.exe` (обычно
+`%USERPROFILE%\.local\bin`). Если команда не находится, выполните
+`uv tool update-shell` и откройте новый терминал. Для MCP-клиентов на Windows
+надёжнее указать этот абсолютный путь в `command` конфигурации.
+
 ## Модели
 
 ### Облачные эмбеддинги
@@ -51,15 +78,85 @@ project-search providers add cloud --type embed \
 
 ### Локальные эмбеддинги и реранкер
 
-Чтобы получать эмбеддинги без облачного провайдера, запустите [llama.cpp](https://github.com/ggml-org/llama.cpp) с подходящей GGUF-моделью эмбеддингов вместо `model.gguf`:
+Локальный режим не требует ключей и внешних API. Нужны [llama.cpp](https://github.com/ggml-org/llama.cpp) и две GGUF-модели:
+
+| Роль                  | Файл                            | Размер  | Источник                              |
+| --------------------- | ------------------------------- | ------- | ------------------------------------- |
+| Эмбеддинги            | `embeddinggemma-2-Q8_0.gguf`    | ~296 МБ | `unsloth/embeddinggemma-2-GGUF`       |
+| Реранкер (опционален) | `qwen3-reranker-0.6b-q8_0.gguf` | ~610 МБ | `pyarn/Qwen3-Reranker-0.6B-Q8_0-GGUF` |
+
+Скачайте модели в `~/models` (Linux) или `%USERPROFILE%\models` (Windows).
+
+**Linux/macOS:**
 
 ```bash
-llama-server --embeddings -m model.gguf --port 8086
+mkdir -p ~/models
+curl -L -o ~/models/embeddinggemma-2-Q8_0.gguf \
+  https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf
+curl -L -o ~/models/qwen3-reranker-0.6b-q8_0.gguf \
+  https://huggingface.co/pyarn/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf
 ```
 
-Оставьте сервер запущенным. В командах `project-search model` ниже укажите `--embed local-embed` вместо `--embed cloud`: стандартный локальный профиль использует `http://127.0.0.1:8086/v1/embeddings`.
+**Windows (PowerShell):**
 
-Реранкер дополнительно упорядочивает результаты и не обязателен. Примеры отключают его флагом `--rerank 0`. Если у вас есть сервер реранжирования на `http://127.0.0.1:8087/v1/rerank`, укажите `--rerank local-rerank`. Смена реранкера не требует переиндексации.
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\models" | Out-Null
+Invoke-WebRequest -Uri "https://huggingface.co/unsloth/embeddinggemma-2-GGUF/resolve/main/embeddinggemma-2-Q8_0.gguf" `
+  -OutFile "$env:USERPROFILE\models\embeddinggemma-2-Q8_0.gguf"
+Invoke-WebRequest -Uri "https://huggingface.co/pyarn/Qwen3-Reranker-0.6B-Q8_0-GGUF/resolve/main/qwen3-reranker-0.6b-q8_0.gguf" `
+  -OutFile "$env:USERPROFILE\models\qwen3-reranker-0.6b-q8_0.gguf"
+```
+
+#### llama.cpp на Linux
+
+Можно скачать готовый архив `llama-*-bin-ubuntu-vulkan-x64.tar.gz` (или
+`llama-*-bin-ubuntu-x64.tar.gz` для CPU) со страницы
+[Releases](https://github.com/ggml-org/llama.cpp/releases), распаковать и
+запускать `llama-server` из папки. Либо собрать с поддержкой своей видеокарты:
+`-DGGML_VULKAN=ON` (AMD/Intel), `-DGGML_CUDA=ON` (NVIDIA) или без флага для CPU.
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp
+cmake -S llama.cpp -B llama.cpp/build -DGGML_VULKAN=ON
+cmake --build llama.cpp/build --config Release -j
+```
+
+Запустите два сервера в отдельных терминалах. `-ngl 99` переносит все слои на GPU; на CPU уберите этот флаг.
+
+```bash
+llama.cpp/build/bin/llama-server --model ~/models/embeddinggemma-2-Q8_0.gguf \
+  --embeddings -ngl 99 --ctx-size 2048 --batch-size 2048 --ubatch-size 2048 \
+  --host 127.0.0.1 --port 8086 --alias embeddinggemma-2-Q8_0.gguf
+
+llama.cpp/build/bin/llama-server --model ~/models/qwen3-reranker-0.6b-q8_0.gguf \
+  --reranking --pooling rank -ngl 99 --ctx-size 4096 --parallel 2 \
+  --host 127.0.0.1 --port 8087 --alias qwen3-reranker-0.6b-q8_0.gguf
+```
+
+#### llama.cpp на Windows
+
+Скачайте готовый архив из [Releases](https://github.com/ggml-org/llama.cpp/releases): `llama-*-bin-win-vulkan-x64.zip` (AMD/Intel), `...-cuda-x64.zip` (NVIDIA) или `...-cpu-x64.zip`. Распакуйте, например, в `%USERPROFILE%\llama`, и запускайте `llama-server.exe` из этой папки (или добавьте её в `PATH`). В отдельных окнах PowerShell:
+
+```powershell
+& "$env:USERPROFILE\llama\llama-server.exe" --model "$env:USERPROFILE\models\embeddinggemma-2-Q8_0.gguf" `
+  --embeddings -ngl 99 --ctx-size 2048 --batch-size 2048 --ubatch-size 2048 `
+  --host 127.0.0.1 --port 8086 --alias embeddinggemma-2-Q8_0.gguf
+
+& "$env:USERPROFILE\llama\llama-server.exe" --model "$env:USERPROFILE\models\qwen3-reranker-0.6b-q8_0.gguf" `
+  --reranking --pooling rank -ngl 99 --ctx-size 4096 --parallel 2 `
+  --host 127.0.0.1 --port 8087 --alias qwen3-reranker-0.6b-q8_0.gguf
+```
+
+Проверьте, что серверы отвечают:
+
+```bash
+curl -s http://127.0.0.1:8086/v1/models
+curl -s http://127.0.0.1:8087/v1/models
+```
+
+На Windows то же самое: `curl.exe -s ...` (в PowerShell `curl` — это alias `Invoke-WebRequest`). Оставьте серверы запущенными. В командах `project-search model` укажите `--embed local-embed` вместо `--embed cloud`: стандартный локальный профиль использует `http://127.0.0.1:8086/v1/embeddings`.
+
+Реранкер дополнительно упорядочивает результаты и не обязателен. Примеры отключают его флагом `--rerank 0`. Если сервер реранжирования на `http://127.0.0.1:8087/v1/rerank` запущен, укажите `--rerank local-rerank`. Смена реранкера не требует переиндексации.
 
 ## Сценарии
 
