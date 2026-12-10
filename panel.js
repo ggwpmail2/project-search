@@ -644,10 +644,11 @@ if (typeof document !== "undefined") {
   $("gopen").onclick = () => {
     const node = graphNodes[graphSelected];
     if (!node) return;
+    const isEntityGraph = $("gtype").value === "text";
     $("rp").value = $("gpp").value;
     $("rk").value = "";
-    $("rpath").value = node.kind === "text" ? "" : node.file;
-    $("rq").value = node.kind === "text" ? node.label : "";
+    $("rpath").value = isEntityGraph ? "" : node.file;
+    $("rq").value = isEntityGraph ? node.label : "";
     document.querySelector('nav button[data-tab="records"]').click();
   };
 
