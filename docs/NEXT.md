@@ -33,7 +33,15 @@
 
 1. **Этап 3 — MCP и шесть клиентов**: проверить установку в Codex CLI/Desktop,
    Claude Code/Desktop, OpenCode CLI/Desktop; смешанный проект, возврат file:lines.
-   (Адаптер уже есть, нужна приёмка в клиентах.)
+   - 2026-12-10: индексы `kniga`, `plitka`, `plitka-wiki`, `mixed` пересобраны
+     `index` под `local-embed`; `project_recall` возвращает `file:lines`.
+   - Зарегистрировано в конфигах: Claude Code (`-s user`), Codex (`~/.codex/config.toml`),
+     OpenCode (`~/.config/opencode/opencode.json`), Claude Desktop
+     (`claude_desktop_config.json`, бэкап рядом).
+   - CLI-приёмка пройдена: Claude Code, Codex CLI, OpenCode (все три вернули
+     `local/classes/Plitkamoscow/CollectionsImport/DTO/Tile.php:31-70`).
+   - Осталось: перезапустить десктопы (Claude, Codex, OpenCode) и проверить
+     вызов `project_recall` в каждом.
 2. Этап 4 — графы wiki/кода/сущностей и настройки в панели.
 3. Этап 5 — публикация: имя, лицензия, перенос с `codesearch`/`textsearch`.
 
