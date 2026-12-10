@@ -449,6 +449,17 @@ def test_api_records_without_index(api, project):
     assert status == 404 and "индекс" in body["error"]
 
 
+def test_api_records_rejects_unknown_embed_profile(api, project):
+    ps.load_providers()  # В хранилище есть профили, которые не должны попасть в ответ.
+    ps.update(project)
+    ps.save_registry({"p": {**project, "models": {"embed": "missing-embed"}}})
+
+    assert api("/api/records?project=p") == (
+        400,
+        {"error": "Некорректное назначение профиля проекта"},
+    )
+
+
 def test_project_status_redacts_provider_query_on_failed_model_lookup(api, monkeypatch):
     profile = ps.add_provider("bad", "embed", "http://127.0.0.1:1/v1/embeddings")
     profile["url"] += "?token=private-url-token"

@@ -1659,7 +1659,11 @@ def records_page(
     if kind not in ("", *KINDS):
         raise ValueError(f"неизвестный вид: {kind}")
     offset, limit = max(0, int(offset)), min(200, max(1, int(limit)))
-    idx = Index(cfg, readonly=True, profile=provider_for(cfg, "embed", seed=False))
+    try:
+        profile = provider_for(cfg, "embed", seed=False)
+    except RuntimeError:
+        raise ValueError("Некорректное назначение профиля проекта") from None
+    idx = Index(cfg, readonly=True, profile=profile)
     if idx.db is None:
         return None
     try:
