@@ -1150,6 +1150,22 @@ def db_for(
     return db
 
 
+def _readonly_db(cfg: dict) -> sqlite3.Connection | None:
+    """Записи и графы читают готовый индекс без профиля эмбеддингов."""
+    pointer = cfg.get("db")
+    path = Path(pointer) if pointer else None
+    if path is None or not path.is_file():
+        candidates = cache_dir().glob(f"{_project_index_prefix(cfg)}-????????????.db")
+        path = max(
+            (p for p in candidates if p.is_file()),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            default=None,
+        )
+    if path is None:
+        return None
+    return db_for({"_db_override": str(path.absolute())}, readonly=True)
+
+
 def fts_row(kind: str, path: str, head: str, body: str) -> str:
     if kind == "code":
         return f"{path}\n{body}\n{split_camel(body)}"
@@ -1662,14 +1678,10 @@ def records_page(
     if kind not in ("", *KINDS):
         raise ValueError(f"неизвестный вид: {kind}")
     offset, limit = max(0, int(offset)), min(200, max(1, int(limit)))
-    try:
-        profile = provider_for(cfg, "embed", seed=False)
-    except RuntimeError:
-        raise ValueError("Некорректное назначение профиля проекта") from None
-    idx = Index(cfg, readonly=True, profile=profile)
-    if idx.db is None:
+    db = _readonly_db(cfg)
+    if db is None:
         return None
-    try:
+    with contextlib.closing(db):
         where, args = [], []
         if kind:
             where.append("kind = ?")
@@ -1678,22 +1690,19 @@ def records_page(
             where.append("path like ?")
             args.append(f"%{path}%")
         if q:
-            where.append("(head like ? or body like ?)")
-            args.extend((f"%{q}%", f"%{q}%"))
+            db.create_function("cf", 1, str.casefold, deterministic=True)
+            where.append("(instr(cf(head), cf(?)) > 0 or instr(cf(body), cf(?)) > 0)")
+            args.extend((q, q))
         clause = (" where " + " and ".join(where)) if where else ""
-        idx.db.execute("begin")  # total и страница из одного снимка индекса
-        total = idx.db.execute(f"select count(*) from chunks{clause}", args).fetchone()[
-            0
-        ]
+        db.execute("begin")  # total и страница из одного снимка индекса
+        total = db.execute(f"select count(*) from chunks{clause}", args).fetchone()[0]
         rows = []
         if offset < total:
-            rows = idx.db.execute(
+            rows = db.execute(
                 f"select path, kind, l1, l2, head, body from chunks{clause}"
                 " order by path, l1 limit ? offset ?",
                 [*args, limit, offset],
             ).fetchall()
-    finally:
-        idx.db.close()
     return {
         "total": total,
         "offset": offset,
@@ -1986,18 +1995,13 @@ def graph(cfg: dict | None, type: str = "wiki") -> dict:
         build = _entity_graph
     else:
         return empty
-    if not _has_index(cfg):
+    db = _readonly_db(cfg)
+    if db is None:
         return empty
-    profile = provider_for(cfg, "embed", seed=False)
-    idx = Index(cfg, readonly=True, profile=profile)
-    if idx.db is None:
-        return empty
-    try:
-        idx.db.execute("begin")  # файлы и чанки из одного снимка индекса
-        files = _graph_files(idx.db)
-        nodes, edges = build(idx.db, files)
-    finally:
-        idx.db.close()
+    with contextlib.closing(db):
+        db.execute("begin")  # файлы и чанки из одного снимка индекса
+        files = _graph_files(db)
+        nodes, edges = build(db, files)
     return {"type": type, "nodes": nodes, "edges": edges}
 
 
@@ -2146,6 +2150,8 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 "/api/providers",
                 "/api/model",
                 "/api/reindex",
+                "/api/records",
+                "/api/graph",
             ) or (u.path == "/api/search" and qs.get("preview") == ["1"])
             if u.path == "/":
                 self._static("panel.html", "text/html; charset=utf-8")

@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -444,20 +445,87 @@ def test_api_records(api, project):
     assert status == 400
 
 
+@pytest.mark.parametrize(
+    ("query", "total"), [("Текст", 1), ("текст", 1), ("Иван", 1), ("%", 1), ("_", 0)]
+)
+def test_api_records_query_matches_literal_unicode_substring(
+    api, project, query, total
+):
+    root = Path(project["root"])
+    (root / "a.md").write_text("# текст\nиван заплатил 10%\n", encoding="utf-8")
+    (root / "b.md").write_text("обычная строка", encoding="utf-8")
+    ps.update(project)
+
+    status, page = api(f"/api/records?project=p&q={urllib.parse.quote(query)}")
+
+    assert status == 200 and page["total"] == total
+    assert [row["path"] for row in page["records"]] == ["a.md"] * total
+
+
 def test_api_records_without_index(api, project):
     status, body = api("/api/records?project=p")
     assert status == 404 and "индекс" in body["error"]
 
 
-def test_api_records_rejects_unknown_embed_profile(api, project):
-    ps.load_providers()  # В хранилище есть профили, которые не должны попасть в ответ.
+@pytest.mark.parametrize(
+    ("endpoint", "result_key"), [("records", "records"), ("graph", "edges")]
+)
+def test_read_api_uses_index_without_embed_provider(
+    api, project, monkeypatch, endpoint, result_key
+):
+    root = Path(project["root"])
+    (root / "a.md").write_text("[[b]]", encoding="utf-8")
+    (root / "b.md").write_text("текст", encoding="utf-8")
+    ps.update(project)
+
+    def offline(*args, **kwargs):
+        raise AssertionError("чтение индекса не должно запрашивать профиль")
+
+    monkeypatch.setattr(ps, "provider_for", offline)
+    status, body = api(f"/api/{endpoint}?project=p")
+
+    assert status == 200 and body[result_key]
+
+
+@pytest.mark.parametrize("endpoint", ["records", "graph"])
+def test_read_api_ignores_unknown_embed_profile(api, project, endpoint):
     ps.update(project)
     ps.save_registry({"p": {**project, "models": {"embed": "missing-embed"}}})
 
-    assert api("/api/records?project=p") == (
-        400,
-        {"error": "Некорректное назначение профиля проекта"},
-    )
+    assert api(f"/api/{endpoint}?project=p")[0] == 200
+
+
+def test_api_records_prefers_db_pointer_then_latest_cached_index(api, project):
+    prefix = ps._project_index_prefix(project)
+    older = ps.cache_dir() / f"{prefix}-ffffffffffff.db"
+    newer = ps.cache_dir() / f"{prefix}-000000000000.db"
+    ps.update({**project, "_db_override": str(older)})
+    (Path(project["root"]) / "b.md").write_text("новая запись", encoding="utf-8")
+    ps.update({**project, "_db_override": str(newer)})
+    os.utime(older, (1, 1))
+    os.utime(newer, (2, 2))
+    (ps.cache_dir() / f"{prefix}-000000000000.aaaaaaaaaaaa.db").write_bytes(b"partial")
+
+    url = "/api/records?project=p"
+    ps.save_registry({"p": {**project, "db": str(older), "db_model": "different"}})
+    status, page = api(url)
+    assert status == 200 and {row["path"] for row in page["records"]} == {"a.md"}
+
+    ps.save_registry({"p": {**project, "db": str(older.with_name("missing.db"))}})
+    status, page = api(url)
+    assert status == 200 and {row["path"] for row in page["records"]} == {
+        "a.md",
+        "b.md",
+    }
+
+
+@pytest.mark.parametrize("endpoint", ["records", "graph"])
+def test_read_api_hides_database_error_details(api, project, endpoint):
+    broken = ps.cache_dir() / "broken.db"
+    broken.write_bytes(b"not a database")
+    ps.save_registry({"p": {**project, "db": str(broken)}})
+
+    assert api(f"/api/{endpoint}?project=p") == (500, {"error": "Ошибка API"})
 
 
 def test_project_status_redacts_provider_query_on_failed_model_lookup(api, monkeypatch):
