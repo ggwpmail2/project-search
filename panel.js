@@ -265,13 +265,15 @@ if (typeof document !== "undefined") {
     const seq = ++recordsSeq;
     if (reset) records.offset = 0;
     const project = $("rp").value;
+    const total = $("rtotal");
+    total.classList.remove("err");
     $("rprev").disabled = $("rnext").disabled = true;
     $("rrows").replaceChildren();
     if (!project) {
-      $("rtotal").textContent = "Выберите проект.";
+      total.textContent = "Выберите проект.";
       return;
     }
-    $("rtotal").textContent = "загрузка…";
+    total.textContent = "загрузка…";
     try {
       const data = await getJSON("/api/records", {
         project,
@@ -283,12 +285,13 @@ if (typeof document !== "undefined") {
       });
       if (seq !== recordsSeq) return;
       $("rrows").replaceChildren(...data.records.map(buildRecordRow));
-      $("rtotal").textContent = `всего: ${data.total}`;
+      total.textContent = `всего: ${data.total}`;
       $("rprev").disabled = records.offset === 0;
       $("rnext").disabled = records.offset + records.limit >= data.total;
     } catch (e) {
       if (seq !== recordsSeq) return;
-      $("rtotal").textContent = e.message;
+      total.classList.add("err");
+      total.textContent = e.message;
     }
   }
 
