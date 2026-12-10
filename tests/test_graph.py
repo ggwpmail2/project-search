@@ -1,3 +1,5 @@
+from contextlib import closing
+
 import project_search as ps
 
 
@@ -60,6 +62,64 @@ def test_wiki_graph_includes_text_kind_md(tmp_path, monkeypatch, fake_model):
 
     assert graph["edges"] == [{"source": "a.md", "target": "b.md", "weight": 1}]
     assert {node["kind"] for node in graph["nodes"]} == {"text"}
+
+
+def test_wiki_graph_counts_link_in_overlapping_chunks_once(
+    tmp_path, monkeypatch, fake_model
+):
+    lines = ["x" * 49] * 120
+    lines[20] = "x" * 44 + "[[b]]"
+    cfg = _index_files(tmp_path, monkeypatch, {"a.md": "\n".join(lines), "b.md": "B"})
+
+    with closing(ps.db_for(cfg, readonly=True)) as db:
+        chunks = db.execute(
+            "select l1, l2, body from chunks where path='a.md' order by l1"
+        ).fetchall()
+    assert len(chunks) >= 2
+    assert sum(l1 <= 21 <= l2 and "[[b]]" in body for l1, l2, body in chunks) == 2
+    assert ps.graph(cfg)["edges"] == [{"source": "a.md", "target": "b.md", "weight": 1}]
+
+
+def test_wiki_graph_keeps_distinct_links_after_trimmed_overlap(
+    tmp_path, monkeypatch, fake_model
+):
+    lines = ["x" * 150] * 7 + ["", "x" * 243 + "[[b]]", "[[b]]"]
+    cfg = _index_files(tmp_path, monkeypatch, {"a.md": "\n".join(lines), "b.md": "B"})
+
+    assert ps.graph(cfg)["edges"] == [{"source": "a.md", "target": "b.md", "weight": 2}]
+
+
+def test_wiki_graph_keeps_links_from_full_line_after_truncated_overlap(
+    tmp_path, monkeypatch, fake_model
+):
+    lines = ["x" * 150] * 7 + ["[[b]]" + "x" * 1600 + "[[b]]", "end"]
+    cfg = _index_files(tmp_path, monkeypatch, {"a.md": "\n".join(lines), "b.md": "B"})
+
+    assert ps.graph(cfg)["edges"] == [{"source": "a.md", "target": "b.md", "weight": 2}]
+
+
+def test_wiki_graph_preserves_resolution_precedence(tmp_path, monkeypatch, fake_model):
+    cfg = _index_files(
+        tmp_path,
+        monkeypatch,
+        {
+            "notes/a.md": "[[local]] [[root.md]] [[unique]] [[deep/target]] [[deep/ambiguous]]",
+            "notes/local.md": "Local",
+            "other/local.md": "Other local",
+            "root.md": "Root",
+            "other/unique.md": "Unique",
+            "other/deep/target.md": "Target",
+            "other/deep/ambiguous.md": "Ambiguous",
+            "more/deep/ambiguous.md": "Also ambiguous",
+        },
+    )
+
+    assert {edge["target"] for edge in ps.graph(cfg)["edges"]} == {
+        "notes/local.md",
+        "root.md",
+        "other/unique.md",
+        "other/deep/target.md",
+    }
 
 
 def test_wiki_graph_limits_nodes_and_edges(tmp_path, monkeypatch, fake_model):

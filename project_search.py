@@ -1712,7 +1712,17 @@ def _graph_files(db) -> dict[str, str]:
     return dict(db.execute("select path, kind from files"))
 
 
-def _resolve_md(target, src, files):
+def _md_suffixes(files):
+    suffixes = {}
+    for path in files:
+        suffix = path
+        while suffix:
+            suffixes[suffix] = None if suffix in suffixes else path
+            suffix = suffix.partition("/")[2]
+    return suffixes
+
+
+def _resolve_md(target, src, files, suffixes):
     target = target.strip().replace("\\", "/").lstrip("/").removesuffix(".md")
     if not target:
         return None
@@ -1722,9 +1732,7 @@ def _resolve_md(target, src, files):
     candidate = posixpath.normpath(candidate) + ".md"
     if candidate in files:
         return candidate
-    suffix = f"/{target}.md"
-    matches = [path for path in files if path.endswith(suffix) or path == suffix[1:]]
-    return matches[0] if len(matches) == 1 else None
+    return suffixes.get(target + ".md")
 
 
 def _limit_graph(pair, files) -> tuple[list[dict], list[dict]]:
@@ -1751,14 +1759,42 @@ def _limit_graph(pair, files) -> tuple[list[dict], list[dict]]:
     return nodes, edges
 
 
+def _md_chunks(db, path):
+    rows = db.execute(
+        "select l1, l2, body from chunks where path=? and l1 > 0 order by l1, l2",
+        (path,),
+    )
+    previous, end, truncated = [], 0, False
+    for first, last, body in rows:
+        lines = body.split("\n")
+        covered = 0
+        if first <= end:
+            # .strip() при индексации убирает крайние пустые строки; сверяем текст перекрытия.
+            # shortcut: одинаковый текст у обрезанных границ неоднозначен без точных позиций.
+            overlap = end - first + 1
+            tail = [line.strip() for line in previous[-overlap:]]
+            prefix = [line.strip() for line in lines[:overlap]]
+            if truncated and overlap == 1 and prefix[0].startswith(tail[-1]):
+                covered = len(tail[-1])
+            else:
+                shared = min(len(tail), len(prefix))
+                while shared and tail[-shared:] != prefix[:shared]:
+                    shared -= 1
+                covered = len("\n".join(lines[:shared]))
+        yield body, covered
+        previous, end, truncated = lines, last, len(body) == MAX_CHARS
+
+
 def _wiki_graph(db, files: dict[str, str]) -> tuple[list[dict], list[dict]]:
     markdown = {path: kind for path, kind in files.items() if path.endswith(".md")}
+    suffixes = _md_suffixes(markdown)
     pair = {}
     for src in markdown:
-        # shortcut: перекрытия чанков могут повторять ссылки, точный вес потребует учёта позиций.
-        for (body,) in db.execute("select body from chunks where path=?", (src,)):
+        for body, covered in _md_chunks(db, src):
             for match in chain(_WIKI_LINK.finditer(body), _MD_LINK.finditer(body)):
-                dst = _resolve_md(match[1], src, markdown)
+                if match.end() <= covered:
+                    continue
+                dst = _resolve_md(match[1], src, markdown, suffixes)
                 if dst and dst != src:
                     pair[src, dst] = pair.get((src, dst), 0) + 1
     return _limit_graph(pair, markdown)
