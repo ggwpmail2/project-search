@@ -1647,6 +1647,57 @@ def hits_json(notes: list[str], hits: list[tuple]) -> dict:
     }
 
 
+def records_page(
+    cfg: dict,
+    *,
+    kind: str = "",
+    path: str = "",
+    q: str = "",
+    offset: int = 0,
+    limit: int = 50,
+) -> dict | None:
+    if kind not in ("", *KINDS):
+        raise ValueError(f"неизвестный вид: {kind}")
+    offset, limit = max(0, int(offset)), min(200, max(1, int(limit)))
+    idx = Index(cfg, readonly=True, profile=provider_for(cfg, "embed", seed=False))
+    if idx.db is None:
+        return None
+    try:
+        where, args = [], []
+        if kind:
+            where.append("kind = ?")
+            args.append(kind)
+        if path:
+            where.append("path like ?")
+            args.append(f"%{path}%")
+        if q:
+            where.append("(head like ? or body like ?)")
+            args.extend((f"%{q}%", f"%{q}%"))
+        clause = (" where " + " and ".join(where)) if where else ""
+        idx.db.execute("begin")  # total и страница из одного снимка индекса
+        total = idx.db.execute(f"select count(*) from chunks{clause}", args).fetchone()[
+            0
+        ]
+        rows = []
+        if offset < total:
+            rows = idx.db.execute(
+                f"select path, kind, l1, l2, head, body from chunks{clause}"
+                " order by path, l1 limit ? offset ?",
+                [*args, limit, offset],
+            ).fetchall()
+    finally:
+        idx.db.close()
+    return {
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "records": [
+            {"path": p, "kind": k, "l1": a, "l2": b, "head": h, "snippet": body[:400]}
+            for p, k, a, b, h, body in rows
+        ],
+    }
+
+
 def graph(cfg: dict) -> dict:
     return {"nodes": [], "edges": []}  # форма под граф связей с Этапа 4
 
@@ -1803,6 +1854,30 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 self._json({"projects": all_stats()})
             elif u.path == "/api/search":
                 self._search(qs)
+            elif u.path == "/api/records":
+                cfg = self._project(qs.get("project", [""])[0])
+                try:
+                    offset = int(qs.get("offset", ["0"])[0])
+                    limit = int(qs.get("limit", ["50"])[0])
+                except ValueError:
+                    self._json({"error": "offset и limit — целые числа"}, 400)
+                    return
+                try:
+                    page = records_page(
+                        cfg,
+                        kind=qs.get("kind", [""])[0],
+                        path=qs.get("path", [""])[0],
+                        q=qs.get("q", [""])[0],
+                        offset=offset,
+                        limit=limit,
+                    )
+                except ValueError as e:
+                    self._json({"error": str(e)}, 400)
+                    return
+                if page is None:
+                    self._json({"error": "индекс не создан"}, 404)
+                else:
+                    self._json(page, no_store=True)
             elif u.path == "/api/graph":
                 try:
                     self._json(graph(self._cfg(qs)))

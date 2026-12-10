@@ -426,6 +426,29 @@ def test_search_follows_legacy_db_pointer(api, project):
     assert status == 200 and result["hits"][0]["path"] == "a.md"
 
 
+def test_api_records(api, project):
+    (Path(project["root"]) / "a.md").write_text(
+        "# Первый\nтекст\n# Второй\nтекст\n# Третий\nтекст\n", encoding="utf-8"
+    )
+    ps.update(project)
+    status, body = api("/api/records?project=p&limit=1")
+    assert status == 200 and body["limit"] == 1 and body["total"] >= 3
+    assert len(body["records"]) == 1
+    status, body = api("/api/records?project=p&kind=bad")
+    assert status == 400
+    status, body = api("/api/records?project=nope")
+    assert status == 400
+    status, body = api("/api/records?project=p&offset=x")
+    assert status == 400
+    status, body = api("/api/records?project=p&limit=x")
+    assert status == 400
+
+
+def test_api_records_without_index(api, project):
+    status, body = api("/api/records?project=p")
+    assert status == 404 and "индекс" in body["error"]
+
+
 def test_project_status_redacts_provider_query_on_failed_model_lookup(api, monkeypatch):
     profile = ps.add_provider("bad", "embed", "http://127.0.0.1:1/v1/embeddings")
     profile["url"] += "?token=private-url-token"
@@ -774,6 +797,7 @@ def test_api_is_readonly(project):
         for path in (
             "/api/projects",
             f"/api/search?q={urllib.parse.quote('новое')}&project=p",
+            "/api/records?project=p",
             "/api/graph?project=p",
         ):
             json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}"))
