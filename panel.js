@@ -1,4 +1,4 @@
-// Логика панели project-search: чистый рендер строк + DOM-обвязка (только в браузере).
+// Логика панели project-search: рендер строк, физика графа и браузерная обвязка.
 
 function projectRowCells(p) {
   return [
@@ -60,6 +60,90 @@ function transferText(transfers) {
     .join("\n\n");
 }
 
+function graphLinks(nodes, edges) {
+  const positions = new Map(nodes.map((node, i) => [node.id, i]));
+  return edges
+    .filter((edge) => positions.has(edge.source) && positions.has(edge.target))
+    .map((edge) => ({
+      a: positions.get(edge.source),
+      b: positions.get(edge.target),
+      weight: edge.weight || 1,
+    }));
+}
+
+function graphStep(nodes, links, opts = {}) {
+  const {
+    repel = 8000,
+    spring = 0.02,
+    rest = 60,
+    center = 0.0005,
+    damping = 0.9,
+    maxSpeed = 20,
+  } = opts;
+  for (let i = 0; i < nodes.length; i++) {
+    const a = nodes[i];
+    for (let j = i + 1; j < nodes.length; j++) {
+      const b = nodes[j];
+      if (a.fixed && b.fixed) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy + 1;
+      const force = repel / (d2 * Math.sqrt(d2));
+      if (!a.fixed) {
+        a.vx -= dx * force;
+        a.vy -= dy * force;
+      }
+      if (!b.fixed) {
+        b.vx += dx * force;
+        b.vy += dy * force;
+      }
+    }
+  }
+  for (const link of links) {
+    const a = nodes[link.a];
+    const b = nodes[link.b];
+    if (!a || !b) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const distance = Math.hypot(dx, dy) || 1;
+    const force = ((distance - rest) * spring) / distance;
+    if (!a.fixed) {
+      a.vx += dx * force;
+      a.vy += dy * force;
+    }
+    if (!b.fixed) {
+      b.vx -= dx * force;
+      b.vy -= dy * force;
+    }
+  }
+  for (const node of nodes) {
+    if (node.fixed) continue;
+    node.vx = (node.vx - node.x * center) * damping;
+    node.vy = (node.vy - node.y * center) * damping;
+    const speed = Math.hypot(node.vx, node.vy);
+    if (speed > maxSpeed) {
+      node.vx *= maxSpeed / speed;
+      node.vy *= maxSpeed / speed;
+    }
+    node.x += node.vx;
+    node.y += node.vy;
+  }
+  return nodes;
+}
+
+function graphPick(nodes, x, y, r = 8) {
+  return nodes.findIndex((node) => Math.hypot(node.x - x, node.y - y) <= r);
+}
+
+function graphNeighbors(links, i) {
+  const neighbors = new Set();
+  for (const link of links) {
+    if (link.a === i) neighbors.add(link.b);
+    if (link.b === i) neighbors.add(link.a);
+  }
+  return [...neighbors];
+}
+
 if (typeof module !== "undefined")
   module.exports = {
     projectRowCells,
@@ -68,6 +152,10 @@ if (typeof module !== "undefined")
     buildRecordRow,
     buildProviderRow,
     transferText,
+    graphLinks,
+    graphStep,
+    graphPick,
+    graphNeighbors,
   };
 
 if (typeof document !== "undefined") {
@@ -95,12 +183,18 @@ if (typeof document !== "undefined") {
     for (const [id, label] of [
       ["pp", "авто (по папке сервера)"],
       ["rp", "выберите проект"],
+      ["gpp", "выберите проект"],
     ]) {
       const sel = $(id);
       const keep = sel.value;
       sel.replaceChildren(new Option(label, ""));
       for (const p of projects) sel.append(new Option(p.id, p.id));
       sel.value = keep;
+      if (id === "gpp") {
+        if (!sel.value) sel.value = projects[0]?.id ?? "";
+        if (sel.value !== keep && $("tab-graph").hidden === false)
+          loadGraphScene();
+      }
     }
   }
 
@@ -113,17 +207,6 @@ if (typeof document !== "undefined") {
     } catch (e) {
       $("perror").textContent = String(e);
       $("perror").hidden = false;
-    }
-  }
-
-  async function loadGraph() {
-    $("graph").textContent = "загрузка…";
-    try {
-      const g = await getJSON("/api/graph");
-      $("graph").textContent =
-        `узлов: ${g.nodes.length}, связей: ${g.edges.length} — граф строится на Этапе 4.`;
-    } catch (e) {
-      $("graph").textContent = "Ошибка /api/graph: " + e.message;
     }
   }
 
@@ -308,6 +391,266 @@ if (typeof document !== "undefined") {
     return loadRecords(false);
   };
 
+  const graphCanvas = $("gcanvas");
+  let graphSeq = 0;
+  let graphFrame = null;
+  let graphNodes = [];
+  let graphEdges = [];
+  let graphSelected = -1;
+  let graphPointer = null;
+  let graphDrag = null;
+  let graphPanX = 0;
+  let graphPanY = 0;
+  let graphZoom = 1;
+
+  function selectGraphNode(i) {
+    graphSelected = i;
+    const node = graphNodes[i];
+    $("gopen").hidden = !node;
+    $("ginfo").textContent = node
+      ? [
+          node.label,
+          `Файл: ${node.file}`,
+          `Степень: ${node.degree}`,
+          `Соседи: ${[...node.neighbors].map((j) => graphNodes[j].label).join(", ") || "—"}`,
+        ].join("\n")
+      : "";
+  }
+
+  async function loadGraphScene() {
+    const seq = ++graphSeq;
+    const project = $("gpp").value;
+    const status = $("gstatus");
+    graphNodes = [];
+    graphEdges = [];
+    graphDrag = graphPointer = null;
+    graphPanX = graphPanY = 0;
+    graphZoom = 1;
+    selectGraphNode(-1);
+    scheduleGraphFrame();
+    status.textContent = project ? "загрузка…" : "Выберите проект.";
+    if (!project) return;
+    try {
+      const { nodes, edges } = await getJSON("/api/graph", {
+        project,
+        type: $("gtype").value,
+      });
+      if (seq !== graphSeq || $("tab-graph").hidden) return;
+      graphNodes = nodes;
+      graphEdges = graphLinks(nodes, edges);
+      const radius =
+        nodes.length > 1 ? Math.max(50, Math.sqrt(nodes.length) * 15) : 0;
+      const size = Math.min(graphCanvas.clientWidth, graphCanvas.clientHeight);
+      graphZoom = Math.max(0.1, Math.min(1, size / (radius * 2 + 40)));
+      nodes.forEach((node, i) => {
+        const angle = (2 * Math.PI * i) / nodes.length;
+        Object.assign(node, {
+          x: Math.cos(angle) * radius,
+          y: Math.sin(angle) * radius,
+          vx: 0,
+          vy: 0,
+          degree: 0,
+          neighbors: new Set(graphNeighbors(graphEdges, i)),
+        });
+      });
+      for (const { a, b } of graphEdges) {
+        nodes[a].degree++;
+        nodes[b].degree++;
+      }
+      for (const node of nodes) node.radius = 5 + Math.min(6, node.degree);
+      for (const node of [...nodes]
+        .sort((a, b) => b.degree - a.degree)
+        .slice(0, 20))
+        node.showLabel = true;
+      status.textContent = graphEdges.length
+        ? `узлов: ${nodes.length}, связей: ${graphEdges.length}`
+        : "Связей не найдено";
+      scheduleGraphFrame();
+    } catch (e) {
+      if (seq === graphSeq)
+        status.textContent = "Ошибка /api/graph: " + e.message;
+    }
+  }
+
+  function graphPoint(ev) {
+    const rect = graphCanvas.getBoundingClientRect();
+    const px = ev.clientX - rect.left;
+    const py = ev.clientY - rect.top;
+    return {
+      px,
+      py,
+      x: (px - rect.width / 2) / graphZoom - graphPanX,
+      y: (py - rect.height / 2) / graphZoom - graphPanY,
+    };
+  }
+
+  function graphNodeAt({ x, y }) {
+    for (let i = graphNodes.length - 1; i >= 0; i--) {
+      const node = graphNodes[i];
+      if (graphPick([node], x, y, node.radius) !== -1) return i;
+    }
+    return -1;
+  }
+
+  function scheduleGraphFrame() {
+    if (graphFrame === null) graphFrame = requestAnimationFrame(drawGraph);
+  }
+
+  function drawGraph() {
+    graphFrame = null;
+    if ($("tab-graph").hidden) return;
+    const width = graphCanvas.clientWidth;
+    const height = graphCanvas.clientHeight;
+    const scale = window.devicePixelRatio || 1;
+    const pixelWidth = Math.round(width * scale);
+    const pixelHeight = Math.round(height * scale);
+    if (graphCanvas.width !== pixelWidth) graphCanvas.width = pixelWidth;
+    if (graphCanvas.height !== pixelHeight) graphCanvas.height = pixelHeight;
+    const ctx = graphCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    if (!graphNodes.length) return;
+
+    graphStep(graphNodes, graphEdges);
+    const hover = graphPointer ? graphNodeAt(graphPoint(graphPointer)) : -1;
+    const hovered = graphNodes[hover];
+    const selected = graphNodes[graphSelected];
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(graphZoom, graphZoom);
+    ctx.translate(graphPanX, graphPanY);
+    ctx.strokeStyle = "#64748b";
+    ctx.lineWidth = 1 / graphZoom;
+    for (const { a, b, weight } of graphEdges) {
+      const opacity = Math.min(0.8, 0.15 + 0.1 * Math.log2(weight + 1));
+      ctx.globalAlpha =
+        hovered && a !== hover && b !== hover ? opacity * 0.2 : opacity;
+      ctx.beginPath();
+      ctx.moveTo(graphNodes[a].x, graphNodes[a].y);
+      ctx.lineTo(graphNodes[b].x, graphNodes[b].y);
+      ctx.stroke();
+    }
+    ctx.font = `${12 / graphZoom}px system-ui`;
+    ctx.textBaseline = "middle";
+    graphNodes.forEach((node, i) => {
+      const active = !hovered || i === hover || hovered.neighbors.has(i);
+      ctx.globalAlpha = active ? 1 : 0.2;
+      ctx.fillStyle = i === graphSelected ? "#9a3412" : "#1d4ed8";
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.radius, 0, 2 * Math.PI);
+      ctx.fill();
+      if (
+        node.showLabel ||
+        i === graphSelected ||
+        selected?.neighbors.has(i) ||
+        (hovered && active)
+      ) {
+        ctx.fillStyle = "#1c1c1c";
+        ctx.fillText(node.label, node.x + node.radius + 3 / graphZoom, node.y);
+      }
+    });
+    ctx.globalAlpha = 1;
+    scheduleGraphFrame();
+  }
+
+  graphCanvas.onpointerdown = (ev) => {
+    if (ev.button !== 0 || graphDrag) return;
+    const start = graphPoint(ev);
+    const node = graphNodes[graphNodeAt(start)];
+    graphCanvas.setPointerCapture(ev.pointerId);
+    graphDrag = {
+      id: ev.pointerId,
+      start,
+      node,
+      x: node?.x,
+      y: node?.y,
+      moved: false,
+    };
+    if (node) {
+      node.fixed = true;
+      node.vx = node.vy = 0;
+    }
+  };
+
+  function moveGraphPointer(ev) {
+    if (graphDrag && ev.pointerId !== graphDrag.id) return;
+    graphPointer = ev;
+    if (!graphDrag) return;
+    const at = graphPoint(ev);
+    const { start, node } = graphDrag;
+    if (Math.hypot(at.px - start.px, at.py - start.py) >= 4)
+      graphDrag.moved = true;
+    if (!graphDrag.moved) return;
+    if (node) {
+      node.x = graphDrag.x + at.x - start.x;
+      node.y = graphDrag.y + at.y - start.y;
+    } else {
+      graphPanX += at.x - start.x;
+      graphPanY += at.y - start.y;
+    }
+  }
+
+  function finishGraphDrag(ev) {
+    if (ev.pointerId !== graphDrag?.id) return;
+    if (ev.type === "pointerup") {
+      moveGraphPointer(ev);
+      if (!graphDrag.moved) selectGraphNode(graphNodeAt(graphPoint(ev)));
+    }
+    if (ev.type !== "pointerup" || ev.pointerType === "touch")
+      graphPointer = null;
+    if (graphDrag.node) graphDrag.node.fixed = false;
+    graphDrag = null;
+  }
+
+  graphCanvas.onpointermove = moveGraphPointer;
+  graphCanvas.onpointerup =
+    graphCanvas.onpointercancel =
+    graphCanvas.onlostpointercapture =
+      finishGraphDrag;
+  graphCanvas.onpointerleave = () => {
+    graphPointer = null;
+  };
+  graphCanvas.onwheel = (ev) => {
+    if (!graphNodes.length || graphDrag) return;
+    ev.preventDefault();
+    const at = graphPoint(ev);
+    const mode = ev.deltaMode;
+    const delta =
+      ev.deltaY * (mode === 1 ? 16 : mode === 2 ? graphCanvas.clientHeight : 1);
+    graphZoom = Math.max(
+      0.1,
+      Math.min(4, graphZoom * Math.exp(-delta * 0.001)),
+    );
+    const after = graphPoint(ev);
+    graphPanX += after.x - at.x;
+    graphPanY += after.y - at.y;
+    graphPointer = ev;
+  };
+  graphCanvas.onkeydown = (ev) => {
+    if (!graphNodes.length) return;
+    if (ev.key === "Escape") selectGraphNode(-1);
+    else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      const count = graphNodes.length;
+      const start =
+        graphSelected < 0 && ev.key === "ArrowLeft" ? 0 : graphSelected;
+      selectGraphNode(
+        (start + (ev.key === "ArrowRight" ? 1 : -1) + count) % count,
+      );
+    }
+  };
+
+  $("gpp").onchange = $("gtype").onchange = loadGraphScene;
+  $("gopen").onclick = () => {
+    const node = graphNodes[graphSelected];
+    if (!node) return;
+    $("rp").value = $("gpp").value;
+    $("rk").value = "";
+    $("rpath").value = node.kind === "text" ? "" : node.file;
+    $("rq").value = node.kind === "text" ? node.label : "";
+    document.querySelector('nav button[data-tab="records"]').click();
+  };
+
   let searchSeq = 0; // монотонный id: только последний запрос трогает DOM
   $("sf").onsubmit = async (ev) => {
     ev.preventDefault();
@@ -362,7 +705,7 @@ if (typeof document !== "undefined") {
         $("tab-" + t).hidden = t !== b.dataset.tab;
       if (b.dataset.tab === "projects") loadProjects();
       if (b.dataset.tab === "records") loadRecords(true);
-      if (b.dataset.tab === "graph") loadGraph();
+      if (b.dataset.tab === "graph") loadGraphScene();
       if (b.dataset.tab === "models") loadModels();
     };
   });

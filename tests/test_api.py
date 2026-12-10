@@ -638,6 +638,34 @@ def test_panel_record_row():
     assert got["rendered"] == got["cells"]
 
 
+def test_panel_graph_physics_and_pick():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    panel = str(Path(__file__).resolve().parents[1] / "panel.js")
+    code = (
+        f"const m = require({json.dumps(panel)});"
+        "const nodes=[{id:'a',x:0,y:0,vx:0,vy:0},{id:'b',x:10,y:0,vx:0,vy:0}];"
+        "const links=m.graphLinks(nodes,[{source:'a',target:'b',weight:2}]);"
+        "m.graphStep(nodes,links,{repel:100,spring:0,center:0,damping:1,maxSpeed:99});"
+        "const fixed=[{id:'f',x:5,y:5,vx:1,vy:1,fixed:true}];"
+        "m.graphStep(fixed,[],{});"
+        "const p=[{x:5,y:5},{x:50,y:50}];"
+        "console.log(JSON.stringify({links, gap: nodes[1].x-nodes[0].x,"
+        " fixed:[fixed[0].x,fixed[0].y,fixed[0].vx],"
+        " hit:m.graphPick(p,6,6,8), miss:m.graphPick(p,30,30,8),"
+        " nb:m.graphNeighbors(links,0)}));"
+    )
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    assert got["links"] == [{"a": 0, "b": 1, "weight": 2}]
+    assert got["gap"] > 10  # отталкивание раздвинуло узлы
+    assert got["fixed"] == [5, 5, 1]  # fixed не двигается
+    assert got["hit"] == 0 and got["miss"] == -1
+    assert got["nb"] == [1]
+
+
 def test_panel_provider_row_and_transfer_text():
     node = shutil.which("node")
     if node is None:

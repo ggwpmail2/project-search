@@ -52,6 +52,24 @@
     .err {
       color: #a00;
     }
+    #gwrap {
+      height: 60vh;
+      border: 1px solid #ccc;
+    }
+    #gcanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+    #gcanvas:active {
+      cursor: grabbing;
+    }
+    #ginfo {
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
     [hidden] {
       display: none;
     }
@@ -150,8 +168,30 @@
   </section>
 
   <section id="tab-graph" hidden>
-    <p>Граф связей проектов появится на Этапе 4.</p>
-    <div id="graph" class="meta"></div>
+    <p>
+      <select id="gpp" aria-label="Проект"></select>
+      <select id="gtype" aria-label="Тип графа">
+        <option value="wiki">wiki</option>
+        <option value="code">code</option>
+        <option value="text">сущности</option>
+      </select>
+      <span id="gstatus" class="meta" role="status"></span>
+    </p>
+    <div id="gwrap">
+      <canvas
+        id="gcanvas"
+        tabindex="0"
+        aria-label="Граф связей"
+        aria-describedby="glegend"
+      >
+        Для отображения графа нужен браузер с поддержкой canvas.
+      </canvas>
+    </div>
+    <p id="glegend" class="meta">
+      Узел = файл/имя, размер = степень. ←/→ — выбрать узел; Esc — снять выбор.
+    </p>
+    <div id="ginfo" class="meta" role="status"></div>
+    <p><button id="gopen" type="button" hidden>Показать записи</button></p>
   </section>
 
   <section id="tab-models" hidden>
