@@ -29,7 +29,7 @@
 
 ## Важно перед работой
 
-- Локальные серверы: `~/dev/ai/llama/run-embed.sh` (:8086), `run-rerank.sh` (:8087).
+- Локальные серверы llama.cpp: эмбеддинги — `:8086`, реранкер — `:8087`.
 - Секреты: только `api_key_env`; API создаёт профили без ключей.
 
 ## Известные хвосты (запаркованы)
@@ -61,15 +61,10 @@
 - Публикация на PyPI и пакет `.mcpb` для Claude Desktop — после стабилизации
   имени и API.
 
-## Дальше по плану README
+## Дальше
 
 1. Публикация на GitHub (push и тег) — после явного подтверждения.
 2. После push проверить команду установки из README:
    `uv tool install "project-search @ git+https://github.com/ggwpmail2/project-search"`.
    Пока в `origin/main` нет `[build-system]` и `[project.scripts]`,
    эта команда не установит бинарь `project-search`.
-
-## Модели
-
-- Реализация: `mimo-v2.6-flash`, `gpt-6.2-sol`; ревью: `gpt-6.2-sol`, `glm-5.4`.
-- Claude-модели не использовать.
