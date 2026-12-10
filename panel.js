@@ -20,6 +20,14 @@ function buildProjectRow(p) {
   return buildTextRow(projectRowCells(p));
 }
 
+function recordRowCells(r) {
+  return [`${r.path}:${r.l1}-${r.l2}`, r.kind, r.head || "", r.snippet];
+}
+
+function buildRecordRow(r) {
+  return buildTextRow(recordRowCells(r));
+}
+
 function buildTextRow(cells) {
   const tr = document.createElement("tr");
   for (const c of cells) {
@@ -56,6 +64,8 @@ if (typeof module !== "undefined")
   module.exports = {
     projectRowCells,
     buildProjectRow,
+    recordRowCells,
+    buildRecordRow,
     buildProviderRow,
     transferText,
   };
@@ -82,11 +92,16 @@ if (typeof document !== "undefined") {
   }
 
   function fillProjectSelect(projects) {
-    const sel = $("pp"),
-      keep = sel.value;
-    sel.replaceChildren(new Option("авто (по папке сервера)", ""));
-    for (const p of projects) sel.append(new Option(p.id, p.id));
-    sel.value = keep;
+    for (const [id, label] of [
+      ["pp", "авто (по папке сервера)"],
+      ["rp", "выберите проект"],
+    ]) {
+      const sel = $(id);
+      const keep = sel.value;
+      sel.replaceChildren(new Option(label, ""));
+      for (const p of projects) sel.append(new Option(p.id, p.id));
+      sel.value = keep;
+    }
   }
 
   async function loadProjects() {
@@ -244,6 +259,52 @@ if (typeof document !== "undefined") {
 
   $("check-providers").onclick = loadModels;
 
+  const records = { offset: 0, limit: 50 };
+  let recordsSeq = 0;
+  async function loadRecords(reset) {
+    const seq = ++recordsSeq;
+    if (reset) records.offset = 0;
+    const project = $("rp").value;
+    $("rprev").disabled = $("rnext").disabled = true;
+    $("rrows").replaceChildren();
+    if (!project) {
+      $("rtotal").textContent = "Выберите проект.";
+      return;
+    }
+    $("rtotal").textContent = "загрузка…";
+    try {
+      const data = await getJSON("/api/records", {
+        project,
+        kind: $("rk").value,
+        path: $("rpath").value,
+        q: $("rq").value,
+        offset: records.offset,
+        limit: records.limit,
+      });
+      if (seq !== recordsSeq) return;
+      $("rrows").replaceChildren(...data.records.map(buildRecordRow));
+      $("rtotal").textContent = `всего: ${data.total}`;
+      $("rprev").disabled = records.offset === 0;
+      $("rnext").disabled = records.offset + records.limit >= data.total;
+    } catch (e) {
+      if (seq !== recordsSeq) return;
+      $("rtotal").textContent = e.message;
+    }
+  }
+
+  $("rf").onsubmit = (ev) => {
+    ev.preventDefault();
+    return loadRecords(true);
+  };
+  $("rprev").onclick = () => {
+    records.offset -= records.limit;
+    return loadRecords(false);
+  };
+  $("rnext").onclick = () => {
+    records.offset += records.limit;
+    return loadRecords(false);
+  };
+
   let searchSeq = 0; // монотонный id: только последний запрос трогает DOM
   $("sf").onsubmit = async (ev) => {
     ev.preventDefault();
@@ -294,9 +355,10 @@ if (typeof document !== "undefined") {
       document
         .querySelectorAll("nav button")
         .forEach((x) => x.classList.toggle("on", x === b));
-      for (const t of ["projects", "search", "graph", "models"])
+      for (const t of ["projects", "search", "records", "graph", "models"])
         $("tab-" + t).hidden = t !== b.dataset.tab;
       if (b.dataset.tab === "projects") loadProjects();
+      if (b.dataset.tab === "records") loadRecords(true);
       if (b.dataset.tab === "graph") loadGraph();
       if (b.dataset.tab === "models") loadModels();
     };

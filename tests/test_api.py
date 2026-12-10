@@ -616,6 +616,28 @@ def test_panel_project_row():
     assert "p" in got["rendered"] and "/srv/proj" in got["rendered"]
 
 
+def test_panel_record_row():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    panel = str(Path(__file__).resolve().parents[1] / "panel.js")
+    code = (
+        f"const m = require({json.dumps(panel)});"
+        "const mk = (tag) => ({ tag, children: [], textContent: '',"
+        " appendChild(c) { this.children.push(c); } });"
+        "globalThis.document = { createElement: mk };"
+        "const r = {path:'a.md', kind:'text', l1:1, l2:40, head:'Глава', snippet:'текст'};"
+        "const row = m.buildRecordRow(r);"
+        "console.log(JSON.stringify({cells: m.recordRowCells(r),"
+        " rendered: row.children.map((td) => td.textContent)}));"
+    )
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    assert got["cells"] == ["a.md:1-40", "text", "Глава", "текст"]
+    assert got["rendered"] == got["cells"]
+
+
 def test_panel_provider_row_and_transfer_text():
     node = shutil.which("node")
     if node is None:

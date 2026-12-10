@@ -60,6 +60,7 @@
   <nav>
     <button data-tab="projects" class="on">Проекты</button>
     <button data-tab="search">Поиск</button>
+    <button data-tab="records">Записи</button>
     <button data-tab="graph">Графы</button>
     <button data-tab="models">Модели</button>
   </nav>
@@ -96,6 +97,56 @@
     </form>
     <div id="notes" class="err"></div>
     <div id="hits"></div>
+  </section>
+
+  <section id="tab-records" hidden>
+    <form id="rf">
+      <select id="rp" title="проект"></select>
+      <select id="rk" title="вид">
+        <option value="">все</option>
+        <option value="code">code</option>
+        <option value="text">text</option>
+        <option value="wiki">wiki</option>
+      </select>
+      <input
+        id="rpath"
+        aria-label="путь содержит"
+        placeholder="путь содержит"
+        autocomplete="off"
+      />
+      <input
+        id="rq"
+        aria-label="текст содержит"
+        placeholder="текст содержит"
+        autocomplete="off"
+      />
+      <button>Показать</button>
+    </form>
+    <p id="rtotal" class="meta" role="status"></p>
+    <table>
+      <thead>
+        <tr>
+          <th>фрагмент</th>
+          <th>вид</th>
+          <th>заголовок</th>
+          <th>текст</th>
+        </tr>
+      </thead>
+      <tbody id="rrows"></tbody>
+    </table>
+    <p>
+      <button
+        id="rprev"
+        type="button"
+        aria-label="Предыдущая страница"
+        disabled
+      >
+        ←
+      </button>
+      <button id="rnext" type="button" aria-label="Следующая страница" disabled>
+        →
+      </button>
+    </p>
   </section>
 
   <section id="tab-graph" hidden>
