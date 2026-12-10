@@ -1,6 +1,6 @@
 # Состояние и следующий шаг
 
-Обновлено: 2026-12-10, HEAD `b5f1a8b`, 226 тестов (`uv run pytest -q`).
+Обновлено: 2026-12-10, 226 тестов (`uv run pytest -q`).
 
 ## Сделано
 
@@ -11,12 +11,15 @@
 - **Этап 2**: профили `providers.json` (embed/rerank), ключи только из env,
   назначение проектам, безопасный `reindex` со сменой указателя, reranker off без
   переиндексации, API `/api/providers|/api/model|/api/reindex`, вкладка «Модели».
+- **Этап 3**: `project_recall` принят во всех шести клиентах — Claude Code/Desktop,
+  Codex CLI/Desktop, OpenCode CLI/Desktop. Регистрация: Claude Code `-s user`,
+  `~/.codex/config.toml`, `~/.config/opencode/opencode.json`,
+  `~/.config/Claude/claude_desktop_config.json` (бэкап `*.bak-project-search`).
+  Индексы `kniga`, `plitka`, `plitka-wiki`, `mixed` пересобраны под `local-embed`;
+  поиск возвращает `file:lines`.
 
 ## Важно перед работой
 
-- После Этапа 2 старые индексы не подходят: один раз выполнить
-  `./project-search index <id>` для каждого проекта (`kniga`, `plitka`, …).
-  До этого MCP/панель честно ответят «индекс не создан».
 - Локальные серверы: `~/dev/ai/llama/run-embed.sh` (:8086), `run-rerank.sh` (:8087).
 - Секреты: только `api_key_env`; API создаёт профили без ключей.
 
@@ -31,19 +34,8 @@
 
 ## Дальше по плану README
 
-1. **Этап 3 — MCP и шесть клиентов**: проверить установку в Codex CLI/Desktop,
-   Claude Code/Desktop, OpenCode CLI/Desktop; смешанный проект, возврат file:lines.
-   - 2026-12-10: индексы `kniga`, `plitka`, `plitka-wiki`, `mixed` пересобраны
-     `index` под `local-embed`; `project_recall` возвращает `file:lines`.
-   - Зарегистрировано в конфигах: Claude Code (`-s user`), Codex (`~/.codex/config.toml`),
-     OpenCode (`~/.config/opencode/opencode.json`), Claude Desktop
-     (`claude_desktop_config.json`, бэкап рядом).
-   - CLI-приёмка пройдена: Claude Code, Codex CLI, OpenCode (все три вернули
-     `local/classes/Plitkamoscow/CollectionsImport/DTO/Tile.php:31-70`).
-   - Осталось: перезапустить десктопы (Claude, Codex, OpenCode) и проверить
-     вызов `project_recall` в каждом.
-2. Этап 4 — графы wiki/кода/сущностей и настройки в панели.
-3. Этап 5 — публикация: имя, лицензия, перенос с `codesearch`/`textsearch`.
+1. Этап 4 — графы wiki/кода/сущностей и настройки в панели.
+2. Этап 5 — публикация: имя, лицензия, перенос с `codesearch`/`textsearch`.
 
 ## Модели
 
