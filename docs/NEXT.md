@@ -22,7 +22,7 @@
   просмотр соседей и переход к записям узла). Живая приёмка на `kniga` и `mixed`:
   API проверен через `curl`, панель — в headless Chrome.
 - **Этап 5**: пакет `project-search` с лицензией MIT, README с установкой,
-  сценариями и миграцией с `codesearch`/`textsearch`. Workflow CI (pytest и
+  сценариями и параметрами `add`. Workflow CI (pytest и
   сборка) прошёл на GitHub. Wheel принят локально: `METADATA` без домашних
   путей; CLI, веб-панель, `/api/graph` и MCP `initialize` работают из
   установленного пакета. Опубликовано в `origin/main`; установка из README
