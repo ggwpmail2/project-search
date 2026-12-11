@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import http.client
 import ipaddress
@@ -129,18 +130,25 @@ def _ensure_cache_dir() -> Path:
 
 
 @contextlib.contextmanager
-def _index_lock(cfg, profile: dict | None = None):
+def _index_lock(cfg, profile: dict | None = None, *, blocking: bool = True):
     """Эксклюзивный lock на время всего refresh'а индекса (discovery → commit)."""
     name = db_path(cfg, profile).name + ".lock"
     with (_ensure_cache_dir() / name).open("a", encoding="utf-8") as f:
-        if os.name == "nt":
-            import msvcrt
+        try:
+            if os.name == "nt":
+                import msvcrt
 
-            msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
+                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                msvcrt.locking(f.fileno(), mode, 1)
+            else:
+                import fcntl
 
-            fcntl.flock(f, fcntl.LOCK_EX)
+                mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+                fcntl.flock(f, mode)
+        except OSError as e:
+            if not blocking and e.errno in (errno.EACCES, errno.EAGAIN):
+                raise ProjectConflict("идёт индексация") from e
+            raise
         yield
 
 
@@ -486,6 +494,104 @@ def add_project(
         reg[pid] = cfg
         save_registry(reg)
     return cfg
+
+
+class ProjectConflict(RuntimeError):
+    pass
+
+
+def create_project(pid: str, root: str, kinds: list[str]) -> dict:
+    if not isinstance(root, str) or not os.path.isdir(root):
+        raise ValueError("корень не найден или не каталог")
+    if not isinstance(kinds, list) or not kinds or any(k not in KINDS for k in kinds):
+        raise ValueError(f"выберите виды из: {', '.join(KINDS)}")
+    if not isinstance(pid, str):
+        raise ValueError("id проекта должен быть строкой")
+    root = os.path.realpath(root)
+    pid = pid.strip() or os.path.basename(root)
+    if not pid:
+        raise ValueError("нужен id проекта")
+    with _registry_lock():
+        reg = load_registry()
+        if pid in reg:
+            raise ProjectConflict("проект уже существует")
+        cfg = default_config(pid, root, list(dict.fromkeys(kinds)))
+        reg[pid] = cfg
+        save_registry(reg)
+    return cfg
+
+
+_INDEX_FILE_SUFFIXES = ("", "-wal", "-shm", ".progress.json", ".lock")
+
+
+def _project_index_paths(cfg: dict) -> set[Path]:
+    cache = cache_dir()
+    prefix = _project_index_prefix(cfg)
+    # Lock может появиться раньше БД, а спутники могут пережить саму БД.
+    paths = {
+        path.with_name(path.name.removesuffix(suffix))
+        for suffix in _INDEX_FILE_SUFFIXES
+        for path in cache.glob(f"{prefix}-*.db{suffix}")
+        if path.is_file() or path.is_symlink()
+    }
+    if pointer := cfg.get("db"):
+        pointed = Path(pointer)
+        # Удаление чистит кэш; сохранённый путь не должен удалять исходники.
+        if pointed.suffix == ".db" and pointed.parent.resolve() == cache.resolve():
+            paths.add(cache / pointed.name)
+    root = os.path.realpath(cfg["root"])
+    for path in cache.glob("????????????.db"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with contextlib.suppress(sqlite3.Error):
+            db = db_for({"_db_override": str(path)}, readonly=True)
+            if db is not None:
+                with contextlib.closing(db):
+                    if db.execute("select v from meta where k='root'").fetchone() == (
+                        root,
+                    ):
+                        paths.add(path)
+    return paths
+
+
+def _unlink_index_file(path: Path) -> bool:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def remove_project(pid: str) -> dict:
+    with _registry_lock():
+        reg = load_registry()
+        paths = sorted(_project_index_paths(reg[pid]))
+        lock_paths = [db.with_name(db.name + ".lock") for db in paths]
+        new_locks = set()
+        committed = False
+        removed = 0
+        with contextlib.ExitStack() as locks:
+            try:
+                for db, lock in zip(paths, lock_paths):
+                    existed = lock.exists()
+                    locks.enter_context(
+                        _index_lock({"_db_override": str(db)}, blocking=False)
+                    )
+                    if not existed:
+                        new_locks.add(lock)
+                del reg[pid]
+                save_registry(reg)
+                committed = True
+                for db in paths:
+                    for suffix in _INDEX_FILE_SUFFIXES[:-1]:
+                        removed += _unlink_index_file(db.with_name(db.name + suffix))
+            finally:
+                if os.name == "nt":
+                    locks.close()  # Windows не позволяет удалить открытый lock-файл.
+                for lock in lock_paths if committed else new_locks:
+                    if _unlink_index_file(lock) and lock not in new_locks:
+                        removed += 1
+    return {"project": pid, "index_files": removed}
 
 
 def _parts(path: str) -> tuple:
@@ -2274,6 +2380,12 @@ class _ApiHandler(BaseHTTPRequestHandler):
                 self._delete_provider(
                     urllib.parse.unquote(path.removeprefix("/api/providers/"))
                 )
+            elif self.command == "POST" and path == "/api/projects":
+                self._create_project(self._body())
+            elif self.command == "DELETE" and path.startswith("/api/projects/"):
+                self._delete_project(
+                    urllib.parse.unquote(path.removeprefix("/api/projects/"))
+                )
             elif (self.command, path) in (
                 ("PUT", "/api/model"),
                 ("POST", "/api/reindex"),
@@ -2289,6 +2401,32 @@ class _ApiHandler(BaseHTTPRequestHandler):
             self._json({"error": "Ошибка API"}, 500)
 
     do_PUT = do_DELETE = do_POST
+
+    def _create_project(self, body: dict) -> None:
+        try:
+            cfg = create_project(
+                body.get("id", ""), body.get("root"), body.get("kinds")
+            )
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+        except ProjectConflict as e:
+            self._json({"error": str(e)}, 409)
+        else:
+            self._json({"project": cfg}, 201)
+
+    def _delete_project(self, pid: str) -> None:
+        try:
+            with self.server.reindex_lock:
+                if self.server.reindex_jobs.get(pid, {}).get("running"):
+                    raise ProjectConflict("идёт индексация")
+                deleted = remove_project(pid)
+                self.server.reindex_jobs.pop(pid, None)
+        except KeyError:
+            self._json({"error": "проект не найден"}, 404)
+        except ProjectConflict as e:
+            self._json({"error": str(e)}, 409)
+        else:
+            self._json({"deleted": deleted})
 
     def _add_provider(self, body: dict) -> None:
         if "api_key_env" in body:
@@ -2337,13 +2475,15 @@ class _ApiHandler(BaseHTTPRequestHandler):
         for field in ("embed", "rerank"):
             if field in body and not isinstance(body[field], str):
                 raise RuntimeError(f"Поле '{field}' должно быть строкой")
-        cfg = self._project(body.get("project"))
-        pid = cfg["id"]
+        requested = body.get("project")
         if self.command == "PUT" and embed is None:
+            pid = self._project(requested)["id"]
             self._json(_assigned_models(set_project_models(pid, rerank=rerank_id)))
             return
         job = {"running": True, "done": 0, "total": 0, "error": None}
         with self.server.reindex_lock:
+            cfg = self._project(requested)
+            pid = cfg["id"]
             if self._reindex_status(pid)["running"]:
                 self._json({"error": "Проект уже переиндексируется"}, 409)
                 return
