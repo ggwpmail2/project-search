@@ -4,6 +4,7 @@ import sqlite3
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -130,6 +131,32 @@ def test_delete_project_api_removes_registry_and_index(api, tmp_path, fake_model
     assert not list(db.parent.glob(db.name + "*"))
     assert source.read_text(encoding="utf-8") == "print(1)\n"
     assert api(path, "DELETE")[0] == 404
+
+
+def test_delete_project_succeeds_when_index_file_cannot_be_unlinked(
+    api, tmp_path, fake_model, monkeypatch
+):
+    root = tmp_path / "repo"
+    root.mkdir()
+    cfg = ps.add_project("repo", str(root), ["code"])
+    ps.update(cfg)
+    db = ps.db_path(cfg)
+    progress = ps.progress_path(cfg)
+    assert db.exists() and progress.exists()
+    unlink = Path.unlink
+
+    def unlink_except_db(path, *args, **kwargs):
+        if path == db:
+            raise PermissionError("index file is in use")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink_except_db)
+    assert api("/api/projects/repo", "DELETE") == (
+        200,
+        {"deleted": {"project": "repo", "index_files": 2}},
+    )
+    assert "repo" not in ps.load_registry()
+    assert db.exists() and not progress.exists()
 
 
 def test_delete_project_refuses_while_locked(api, tmp_path, fake_model):

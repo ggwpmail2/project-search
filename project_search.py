@@ -557,7 +557,8 @@ def _project_index_paths(cfg: dict) -> set[Path]:
 def _unlink_index_file(path: Path) -> bool:
     try:
         path.unlink()
-    except FileNotFoundError:
+    except OSError:
+        # Очистка кэша не отменяет уже сохранённое удаление из реестра.
         return False
     return True
 
