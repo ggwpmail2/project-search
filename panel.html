@@ -1,233 +1,731 @@
 <!doctype html>
 <html lang="ru">
-  <meta charset="utf-8" />
-  <title>project-search</title>
-  <style>
-    body {
-      font:
-        14px/1.45 system-ui,
-        sans-serif;
-      margin: 1rem;
-      color: #1c1c1c;
-    }
-    nav button {
-      margin-right: 0.5rem;
-      padding: 0.35rem 0.8rem;
-      cursor: pointer;
-    }
-    nav button.on {
-      font-weight: 700;
-    }
-    table {
-      border-collapse: collapse;
-      width: 100%;
-    }
-    th,
-    td {
-      border-bottom: 1px solid #ccc;
-      padding: 0.3rem 0.5rem;
-      text-align: left;
-      vertical-align: top;
-    }
-    #sf input,
-    #sf select {
-      padding: 0.3rem;
-    }
-    #q {
-      width: 22rem;
-    }
-    .hit {
-      border-bottom: 1px solid #e5e5e5;
-      padding: 0.4rem 0;
-    }
-    .meta {
-      color: #555;
-    }
-    pre {
-      white-space: pre-wrap;
-      word-break: break-word;
-      margin: 0.2rem 0;
-      font-family: ui-monospace, monospace;
-    }
-    .err {
-      color: #a00;
-    }
-    #gwrap {
-      height: 60vh;
-      border: 1px solid #ccc;
-    }
-    #gcanvas {
-      display: block;
-      width: 100%;
-      height: 100%;
-      touch-action: none;
-      cursor: grab;
-    }
-    #gcanvas:active {
-      cursor: grabbing;
-    }
-    #ginfo {
-      white-space: pre-line;
-      overflow-wrap: anywhere;
-    }
-    [hidden] {
-      display: none;
-    }
-  </style>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>project-search</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0e141b;
+        --panel: #151e28;
+        --surface: #1e2b38;
+        --line: #344453;
+        --text: #edf2f7;
+        --muted: #a7b6c5;
+        --accent: #7ce2cd;
+        --danger: #ffabae;
+        --radius: 12px;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        display: grid;
+        grid-template-columns: 13.5rem minmax(0, 1fr);
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font:
+          14px/1.5 system-ui,
+          sans-serif;
+      }
+      aside {
+        position: sticky;
+        top: 0;
+        align-self: start;
+        min-height: 100vh;
+        background: var(--panel);
+        border-inline-end: 1px solid var(--line);
+        padding: 1.5rem 1rem;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 0.65rem;
+        margin: 0 0 2rem;
+        font:
+          700 0.95rem/1.5 ui-monospace,
+          monospace;
+      }
+      .brand span {
+        display: grid;
+        place-items: center;
+        width: 2rem;
+        height: 2rem;
+        border-radius: 8px;
+        background: var(--accent);
+        color: var(--bg);
+      }
+      nav {
+        display: grid;
+        gap: 0.25rem;
+      }
+      nav button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--muted);
+        text-align: left;
+      }
+      nav button span {
+        display: inline-block;
+        width: 1.65rem;
+        font-size: 1rem;
+      }
+      nav button[aria-current="page"] {
+        border-color: var(--line);
+        background: var(--surface);
+        color: var(--accent);
+      }
+      main {
+        width: 100%;
+        max-width: 90rem;
+        padding: clamp(1rem, 3.5vw, 3rem);
+      }
+      header {
+        margin-bottom: 1.5rem;
+      }
+      h1,
+      h2,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(1.75rem, 4vw, 2.4rem);
+        line-height: 1.15;
+      }
+      h2 {
+        font-size: 1.1rem;
+      }
+      header p,
+      h2 + p {
+        margin-top: 0.4rem;
+      }
+      .card,
+      dialog {
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        background: var(--panel);
+        padding: clamp(1rem, 2.5vw, 1.5rem);
+      }
+      .card + .card {
+        margin-top: 1rem;
+      }
+      .toolbar,
+      .project-fields,
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: end;
+        gap: 0.65rem;
+      }
+      .project-fields {
+        margin-top: 1rem;
+      }
+      .field {
+        display: grid;
+        gap: 0.25rem;
+        min-width: 0;
+        color: var(--muted);
+      }
+      .field-grow {
+        flex: 1 1 15rem;
+      }
+      button,
+      input,
+      select {
+        min-height: 2.45rem;
+        max-width: 100%;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 0.45rem 0.7rem;
+        color: var(--text);
+        font: inherit;
+      }
+      input:not([type="checkbox"]),
+      select {
+        background: var(--bg);
+      }
+      input::placeholder {
+        color: var(--muted);
+        opacity: 1;
+      }
+      button {
+        background: var(--surface);
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) {
+        border-color: var(--accent);
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      button.primary {
+        background: var(--accent);
+        color: var(--bg);
+      }
+      button.primary:hover:not(:disabled) {
+        background: #a5f2e3;
+      }
+      button.danger {
+        color: var(--danger);
+      }
+      button.danger:hover:not(:disabled) {
+        border-color: var(--danger);
+      }
+      button.danger.primary {
+        background: var(--danger);
+        color: var(--bg);
+      }
+      button.danger.primary:hover:not(:disabled) {
+        background: #ffc4c6;
+      }
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+      }
+      fieldset {
+        margin: 0;
+        padding: 0;
+        border: 0;
+        min-width: 0;
+      }
+      legend {
+        margin-bottom: 0.25rem;
+        padding: 0;
+        color: var(--muted);
+      }
+      .choices {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem;
+      }
+      .choices label {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        min-height: 2.45rem;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        padding: 0.45rem 0.65rem;
+        background: var(--bg);
+        cursor: pointer;
+      }
+      input[type="checkbox"] {
+        margin: 0;
+        min-height: 0;
+        accent-color: var(--accent);
+      }
+      .table-wrap {
+        overflow-x: auto;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        margin-top: 0.85rem;
+      }
+      .table-wrap:focus-visible {
+        outline-offset: 2px;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th,
+      td {
+        border-bottom: 1px solid var(--line);
+        padding: 0.6rem 0.7rem;
+        text-align: left;
+        vertical-align: top;
+        overflow-wrap: anywhere;
+      }
+      th {
+        background: var(--surface);
+        color: var(--muted);
+        font-size: 0.82rem;
+        white-space: nowrap;
+      }
+      tr:last-child td {
+        border-bottom: 0;
+      }
+      tbody tr:hover {
+        background: var(--bg);
+      }
+      #ptable table {
+        min-width: 48rem;
+      }
+      #prows td:first-child {
+        font-weight: 700;
+        min-width: 7rem;
+      }
+      #prows td:nth-child(2) {
+        min-width: 10rem;
+      }
+      #prows td:nth-child(3),
+      #prows td:nth-child(5) {
+        white-space: nowrap;
+      }
+      #prows td:nth-child(6) {
+        overflow-wrap: normal;
+      }
+      #prows td:nth-child(2),
+      #rrows td:first-child {
+        font-family: ui-monospace, monospace;
+      }
+      td.project-actions {
+        min-width: 10rem;
+      }
+      .project-actions button {
+        display: block;
+        min-height: 2rem;
+        padding: 0.25rem 0.55rem;
+      }
+      .project-actions button + button {
+        margin: 0.25rem 0 0 0;
+      }
+      .project-actions span {
+        display: block;
+        margin-top: 0.25rem;
+      }
+      .status {
+        margin-top: 0.75rem;
+        overflow-wrap: anywhere;
+      }
+      .meta {
+        color: var(--muted);
+      }
+      .err {
+        color: var(--danger);
+      }
+      .status:empty,
+      .project-actions span:empty {
+        margin: 0;
+      }
+      .hit {
+        border-top: 1px solid var(--line);
+        padding: 0.75rem 0;
+      }
+      .hit:last-child {
+        padding-bottom: 0;
+      }
+      pre {
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        margin: 0.4rem 0 0;
+        font-family: ui-monospace, monospace;
+      }
+      #notes {
+        white-space: pre-line;
+      }
+      #rpages {
+        margin-top: 0.85rem;
+      }
+      #gwrap {
+        height: 60vh;
+        margin-block: 0.85rem;
+        background: var(--bg);
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+      #gcanvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+        touch-action: none;
+        cursor: grab;
+      }
+      #gcanvas:active {
+        cursor: grabbing;
+      }
+      #ginfo {
+        white-space: pre-line;
+      }
+      dialog {
+        width: min(27rem, calc(100% - 2rem));
+        overflow-wrap: anywhere;
+      }
+      dialog::backdrop {
+        background: rgb(5 10 16 / 78%);
+      }
+      dialog .actions {
+        justify-content: flex-end;
+        margin-top: 1.2rem;
+      }
+      [hidden] {
+        display: none;
+      }
+      @media (max-width: 48rem) {
+        body {
+          grid-template-columns: minmax(0, 1fr);
+          grid-template-rows: auto 1fr;
+        }
+        aside {
+          position: static;
+          min-height: 0;
+          border-inline-end: 0;
+          border-bottom: 1px solid var(--line);
+          padding: 0.8rem 1rem;
+        }
+        .brand {
+          margin-bottom: 0.65rem;
+        }
+        nav {
+          display: flex;
+          flex-wrap: wrap;
+        }
+        nav button {
+          padding-inline: 0.5rem;
+        }
+        nav button span {
+          width: auto;
+          margin-inline-end: 0.25rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <p class="brand"><span aria-hidden="true">⌕</span> project-search</p>
+      <nav aria-label="Разделы панели">
+        <button
+          type="button"
+          data-tab="projects"
+          aria-controls="tab-projects"
+          aria-current="page"
+        >
+          <span aria-hidden="true">▤</span>Проекты
+        </button>
+        <button type="button" data-tab="search" aria-controls="tab-search">
+          <span aria-hidden="true">⌕</span>Поиск
+        </button>
+        <button type="button" data-tab="records" aria-controls="tab-records">
+          <span aria-hidden="true">≡</span>Записи
+        </button>
+        <button type="button" data-tab="graph" aria-controls="tab-graph">
+          <span aria-hidden="true">◇</span>Графы
+        </button>
+        <button type="button" data-tab="models" aria-controls="tab-models">
+          <span aria-hidden="true">⊞</span>Модели
+        </button>
+      </nav>
+    </aside>
 
-  <nav>
-    <button data-tab="projects" class="on">Проекты</button>
-    <button data-tab="search">Поиск</button>
-    <button data-tab="records">Записи</button>
-    <button data-tab="graph">Графы</button>
-    <button data-tab="models">Модели</button>
-  </nav>
+    <main>
+      <section id="tab-projects">
+        <header>
+          <h1>Проекты</h1>
+          <p class="meta">
+            Подключайте локальные папки и управляйте их индексами.
+          </p>
+        </header>
+        <div class="card">
+          <h2>Подключённые проекты</h2>
+          <p id="perror" class="status err" role="alert"></p>
+          <p id="pstatus" class="status meta" role="status">
+            Загружаем проекты…
+          </p>
+          <div
+            class="table-wrap"
+            id="ptable"
+            role="region"
+            aria-label="Таблица проектов"
+            tabindex="0"
+            hidden
+          >
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">ID</th>
+                  <th scope="col">Папка</th>
+                  <th scope="col">Файлы<br />всего / в индексе</th>
+                  <th scope="col">Фрагменты</th>
+                  <th scope="col">МБ</th>
+                  <th scope="col">Обновлён</th>
+                  <th scope="col">Ошибка</th>
+                  <th scope="col">Действия</th>
+                </tr>
+              </thead>
+              <tbody id="prows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Добавить проект</h2>
+          <p class="meta">Индекс можно создать после добавления проекта.</p>
+          <form id="add-project">
+            <div class="project-fields">
+              <label class="field" for="np-id">
+                ID (необязательно)
+                <input
+                  id="np-id"
+                  placeholder="По имени папки"
+                  autocomplete="off"
+                />
+              </label>
+              <label class="field field-grow" for="np-root">
+                Путь к папке
+                <input
+                  id="np-root"
+                  placeholder="/home/user/project"
+                  autocomplete="off"
+                  required
+                />
+              </label>
+              <fieldset id="np-kinds">
+                <legend>Виды записей</legend>
+                <div class="choices">
+                  <label><input type="checkbox" value="code" /> code</label>
+                  <label><input type="checkbox" value="text" /> text</label>
+                  <label><input type="checkbox" value="wiki" /> wiki</label>
+                </div>
+              </fieldset>
+              <button id="np-submit" class="primary" type="submit">
+                Добавить
+              </button>
+            </div>
+            <p id="np-error" class="status err" role="alert"></p>
+            <p id="np-status" class="status meta" role="status"></p>
+          </form>
+        </div>
+      </section>
 
-  <section id="tab-projects">
-    <table>
-      <thead>
-        <tr>
-          <th>id</th>
-          <th>root</th>
-          <th>файлы (всего/индекс)</th>
-          <th>куски</th>
-          <th>МБ</th>
-          <th>обновлён</th>
-          <th>ошибка</th>
-        </tr>
-      </thead>
-      <tbody id="prows"></tbody>
-    </table>
-    <p id="perror" class="err" hidden></p>
-  </section>
+      <section id="tab-search" hidden>
+        <header>
+          <h1>Поиск</h1>
+          <p class="meta">Ищите по содержимому проиндексированных файлов.</p>
+        </header>
+        <div class="card">
+          <form id="sf" class="toolbar">
+            <label class="field field-grow" for="q"
+              >Запрос
+              <input id="q" placeholder="Что найти?" autocomplete="off" />
+            </label>
+            <label class="field" for="pp"
+              >Проект
+              <select id="pp"></select
+            ></label>
+            <label class="field" for="kk"
+              >Вид
+              <select id="kk">
+                <option value="">Авто</option>
+                <option value="code">code</option>
+                <option value="text">text</option>
+                <option value="wiki">wiki</option>
+              </select>
+            </label>
+            <button class="primary" type="submit">Искать</button>
+          </form>
+          <div id="notes" class="status err" role="status"></div>
+          <div id="hits" class="status" aria-live="polite"></div>
+        </div>
+      </section>
 
-  <section id="tab-search" hidden>
-    <form id="sf">
-      <input id="q" placeholder="запрос" autocomplete="off" />
-      <select id="pp" title="проект"></select>
-      <select id="kk" title="вид">
-        <option value="">auto</option>
-        <option value="code">code</option>
-        <option value="text">text</option>
-        <option value="wiki">wiki</option>
-      </select>
-      <button>Искать</button>
-    </form>
-    <div id="notes" class="err"></div>
-    <div id="hits"></div>
-  </section>
+      <section id="tab-records" hidden>
+        <header>
+          <h1>Записи</h1>
+          <p class="meta">
+            Просматривайте фрагменты индекса и фильтруйте их по виду, пути или
+            тексту.
+          </p>
+        </header>
+        <div class="card">
+          <form id="rf" class="toolbar">
+            <label class="field" for="rp"
+              >Проект
+              <select id="rp"></select
+            ></label>
+            <label class="field" for="rk"
+              >Вид
+              <select id="rk">
+                <option value="">Все виды</option>
+                <option value="code">code</option>
+                <option value="text">text</option>
+                <option value="wiki">wiki</option>
+              </select>
+            </label>
+            <label class="field field-grow" for="rpath"
+              >Путь содержит
+              <input id="rpath" autocomplete="off" />
+            </label>
+            <label class="field field-grow" for="rq"
+              >Текст содержит
+              <input id="rq" autocomplete="off" />
+            </label>
+            <button class="primary" type="submit">Показать</button>
+          </form>
+          <p id="rtotal" class="status meta" role="status"></p>
+          <div
+            class="table-wrap"
+            id="rtable"
+            role="region"
+            aria-label="Таблица записей"
+            tabindex="0"
+            hidden
+          >
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Фрагмент</th>
+                  <th scope="col">Вид</th>
+                  <th scope="col">Заголовок</th>
+                  <th scope="col">Текст</th>
+                </tr>
+              </thead>
+              <tbody id="rrows"></tbody>
+            </table>
+          </div>
+          <div class="actions" id="rpages" hidden>
+            <button
+              id="rprev"
+              type="button"
+              aria-label="Предыдущая страница"
+              disabled
+            >
+              ←
+            </button>
+            <button
+              id="rnext"
+              type="button"
+              aria-label="Следующая страница"
+              disabled
+            >
+              →
+            </button>
+          </div>
+        </div>
+      </section>
 
-  <section id="tab-records" hidden>
-    <form id="rf">
-      <select id="rp" title="проект"></select>
-      <select id="rk" title="вид">
-        <option value="">все</option>
-        <option value="code">code</option>
-        <option value="text">text</option>
-        <option value="wiki">wiki</option>
-      </select>
-      <input
-        id="rpath"
-        aria-label="путь содержит"
-        placeholder="путь содержит"
-        autocomplete="off"
-      />
-      <input
-        id="rq"
-        aria-label="текст содержит"
-        placeholder="текст содержит"
-        autocomplete="off"
-      />
-      <button>Показать</button>
-    </form>
-    <p id="rtotal" class="meta" role="status"></p>
-    <table>
-      <thead>
-        <tr>
-          <th>фрагмент</th>
-          <th>вид</th>
-          <th>заголовок</th>
-          <th>текст</th>
-        </tr>
-      </thead>
-      <tbody id="rrows"></tbody>
-    </table>
-    <p>
-      <button
-        id="rprev"
-        type="button"
-        aria-label="Предыдущая страница"
-        disabled
-      >
-        ←
-      </button>
-      <button id="rnext" type="button" aria-label="Следующая страница" disabled>
-        →
-      </button>
-    </p>
-  </section>
+      <section id="tab-graph" hidden>
+        <header>
+          <h1>Графы</h1>
+          <p class="meta">
+            Исследуйте связи между файлами и сущностями проекта.
+          </p>
+        </header>
+        <div class="card">
+          <div class="toolbar">
+            <label class="field" for="gpp"
+              >Проект
+              <select id="gpp"></select
+            ></label>
+            <label class="field" for="gtype"
+              >Тип графа
+              <select id="gtype">
+                <option value="wiki">wiki</option>
+                <option value="code">code</option>
+                <option value="text">сущности</option>
+              </select>
+            </label>
+          </div>
+          <p id="gstatus" class="status meta" role="status"></p>
+          <div id="gwrap">
+            <canvas
+              id="gcanvas"
+              tabindex="0"
+              aria-label="Граф связей"
+              aria-describedby="glegend"
+            >
+              Для отображения графа нужен браузер с поддержкой canvas.
+            </canvas>
+          </div>
+          <p id="glegend" class="meta">
+            Узел = файл/имя, размер = степень. ←/→ — выбрать узел; Esc — снять
+            выбор.
+          </p>
+          <div id="ginfo" class="status meta" role="status"></div>
+          <button id="gopen" class="status" type="button" hidden>
+            Показать записи
+          </button>
+        </div>
+      </section>
 
-  <section id="tab-graph" hidden>
-    <p>
-      <select id="gpp" aria-label="Проект"></select>
-      <select id="gtype" aria-label="Тип графа">
-        <option value="wiki">wiki</option>
-        <option value="code">code</option>
-        <option value="text">сущности</option>
-      </select>
-      <span id="gstatus" class="meta" role="status"></span>
-    </p>
-    <div id="gwrap">
-      <canvas
-        id="gcanvas"
-        tabindex="0"
-        aria-label="Граф связей"
-        aria-describedby="glegend"
-      >
-        Для отображения графа нужен браузер с поддержкой canvas.
-      </canvas>
-    </div>
-    <p id="glegend" class="meta">
-      Узел = файл/имя, размер = степень. ←/→ — выбрать узел; Esc — снять выбор.
-    </p>
-    <div id="ginfo" class="meta" role="status"></div>
-    <p><button id="gopen" type="button" hidden>Показать записи</button></p>
-  </section>
+      <section id="tab-models" hidden>
+        <header>
+          <h1>Модели</h1>
+          <p class="meta">
+            Провайдеры поиска и назначение профилей по проектам.
+          </p>
+        </header>
+        <div class="card">
+          <div class="toolbar">
+            <h2>Провайдеры</h2>
+            <button id="check-providers" type="button">
+              Проверить доступность
+            </button>
+          </div>
+          <p id="providers-status" class="status meta" role="status"></p>
+          <div
+            class="table-wrap"
+            role="region"
+            aria-label="Таблица провайдеров"
+            tabindex="0"
+          >
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">ID</th>
+                  <th scope="col">Тип</th>
+                  <th scope="col">URL</th>
+                  <th scope="col">Модель</th>
+                  <th scope="col">Доступность</th>
+                </tr>
+              </thead>
+              <tbody id="provider-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Модели проектов</h2>
+          <p class="meta">
+            После смены профиля эмбеддингов соберите индекс для нового профиля.
+          </p>
+          <p id="models-error" class="status err" role="alert"></p>
+          <div
+            class="table-wrap"
+            role="region"
+            aria-label="Таблица моделей проектов"
+            tabindex="0"
+          >
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Проект</th>
+                  <th scope="col">Эмбеддинги</th>
+                  <th scope="col">Реранкер</th>
+                  <th scope="col">Индекс</th>
+                </tr>
+              </thead>
+              <tbody id="model-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Что передаётся</h2>
+          <p class="meta">
+            Данные для провайдеров из последнего поиска в этой вкладке браузера.
+          </p>
+          <pre id="transfers">Выполните поиск, чтобы увидеть его данные.</pre>
+        </div>
+      </section>
+    </main>
 
-  <section id="tab-models" hidden>
-    <h2>Провайдеры</h2>
-    <button id="check-providers" type="button">Проверить доступность</button>
-    <p id="providers-status" role="status"></p>
-    <table>
-      <thead>
-        <tr>
-          <th>id</th>
-          <th>Тип</th>
-          <th>URL</th>
-          <th>Модель</th>
-          <th>Доступность</th>
-        </tr>
-      </thead>
-      <tbody id="provider-rows"></tbody>
-    </table>
-    <h2>Модели проектов</h2>
-    <p>После смены профиля эмбеддингов соберите индекс для нового профиля.</p>
-    <p id="models-error" class="err" role="status"></p>
-    <table>
-      <thead>
-        <tr>
-          <th>Проект</th>
-          <th>Эмбеддинги</th>
-          <th>Реранкер</th>
-          <th>Индекс</th>
-        </tr>
-      </thead>
-      <tbody id="model-rows"></tbody>
-    </table>
-    <h2>Что передаётся</h2>
-    <p>Данные для провайдеров из последнего поиска в этой вкладке браузера.</p>
-    <pre id="transfers">Выполните поиск, чтобы увидеть его данные.</pre>
-  </section>
+    <dialog
+      id="confirm"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-note"
+    >
+      <h2 id="confirm-title">Удалить проект?</h2>
+      <p id="confirm-note">Индекс будет удалён, исходные файлы — нет.</p>
+      <p id="confirm-error" class="status err" role="alert"></p>
+      <form class="actions" method="dialog">
+        <button id="confirm-cancel" type="submit" autofocus>Отмена</button>
+        <button id="confirm-delete" class="primary danger" type="button">
+          Удалить проект
+        </button>
+      </form>
+    </dialog>
 
-  <script src="panel.js"></script>
+    <script src="panel.js"></script>
+  </body>
 </html>

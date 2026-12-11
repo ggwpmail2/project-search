@@ -658,13 +658,20 @@ def test_panel_project_row():
     code = (
         f"const m = require({json.dumps(panel)});"
         "const mk = (tag) => ({ tag, children: [], textContent: '',"
-        " className: '', title: '', appendChild(c) { this.children.push(c); } });"
+        " className: '', setAttribute() {}, appendChild(c) { this.children.push(c); } });"
         "globalThis.document = { createElement: mk };"
         "const p = {id:'p',root:'/srv/proj',files:{total:5,indexed:3},"
         "chunks:{text:12,code:2},size_mb:1.5,updated:null,error:null};"
-        "const row = m.buildProjectRow(p);"
+        "const calls = [];"
+        "const row = m.buildProjectRow(p,"
+        " (id) => calls.push(['index', id]), (id) => calls.push(['delete', id]));"
+        "const actions = row.children[7];"
+        "for (const button of actions.children.filter((el) => el.tag === 'button'))"
+        " button.onclick();"
         "console.log(JSON.stringify({cells: m.projectRowCells(p),"
-        " tag: row.tag, rendered: row.children.map((td) => td.textContent)}));"
+        " tag: row.tag, rendered: row.children.map((td) => [td.tag, td.textContent]),"
+        " actions: actions.children.filter((el) => el.tag === 'button')"
+        " .map((el) => [el.type, el.textContent]), calls}));"
     )
     out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
@@ -680,8 +687,26 @@ def test_panel_project_row():
     ]
     assert got["cells"] == expected
     assert got["tag"] == "tr"  # вернул именно <tr>, а не undefined
-    assert got["rendered"] == expected  # children — заполненные ячейки
-    assert "p" in got["rendered"] and "/srv/proj" in got["rendered"]
+    assert got["rendered"] == [["td", text] for text in [*expected, ""]]
+    assert got["actions"] == [["button", "Индексировать"], ["button", "Удалить"]]
+    assert got["calls"] == [["index", "p"], ["delete", "p"]]
+
+
+def test_panel_project_form_and_record_autoload():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    panel = str(Path(__file__).resolve().parents[1] / "panel.js")
+    code = (
+        f"const m = require({json.dumps(panel)});"
+        "globalThis.document = { createElement: (tag) => ({ tag, children: [],"
+        " textContent: '', appendChild(c){this.children.push(c);} }) };"
+        "const v = m.projectFormValues({id:'', root:'/tmp/x', kinds:['code','wiki']});"
+        "console.log(JSON.stringify(v));"
+    )
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == {"root": "/tmp/x", "kinds": ["code", "wiki"]}
 
 
 def test_panel_record_row():

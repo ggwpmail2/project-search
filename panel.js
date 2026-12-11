@@ -14,10 +14,43 @@ function projectRowCells(p) {
   ];
 }
 
-// buildProjectRow — вне браузерного блока и только по document.createElement на момент
-// вызова: так тест на node со стабом document проверяет, что строка реально собирается.
-function buildProjectRow(p) {
-  return buildTextRow(projectRowCells(p));
+function buildProjectRow(p, onIndex, onDelete, activeActions) {
+  const row = buildTextRow(projectRowCells(p));
+  if (activeActions) {
+    row.appendChild(activeActions);
+    return row;
+  }
+  const actions = document.createElement("td");
+  actions.className = "project-actions";
+  const index = document.createElement("button");
+  index.type = "button";
+  index.textContent = "Индексировать";
+  index.setAttribute("aria-label", `Индексировать проект ${p.id}`);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "danger";
+  remove.textContent = "Удалить";
+  remove.setAttribute("aria-label", `Удалить проект ${p.id}`);
+  const status = document.createElement("span");
+  status.className = "meta";
+  status.textContent = p.error
+    ? ""
+    : p.db
+      ? "Индекс готов"
+      : "Индекс не создан";
+  status.setAttribute("role", "status");
+  index.onclick = () => onIndex(p.id, index, remove, status);
+  remove.onclick = () => onDelete(p.id);
+  actions.appendChild(index);
+  actions.appendChild(remove);
+  actions.appendChild(status);
+  row.appendChild(actions);
+  return row;
+}
+
+function projectFormValues({ id, root, kinds }) {
+  id = id.trim();
+  return id ? { id, root, kinds } : { root, kinds };
 }
 
 function recordRowCells(r) {
@@ -148,6 +181,7 @@ if (typeof module !== "undefined")
   module.exports = {
     projectRowCells,
     buildProjectRow,
+    projectFormValues,
     recordRowCells,
     buildRecordRow,
     buildProviderRow,
@@ -167,7 +201,10 @@ if (typeof document !== "undefined") {
     const url = params ? path + "?" + new URLSearchParams(params) : path;
     const r = await fetch(url, init);
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || "HTTP " + r.status);
+    if (!r.ok)
+      throw Object.assign(new Error(data.error || "HTTP " + r.status), {
+        status: r.status,
+      });
     return data;
   }
 
@@ -189,7 +226,11 @@ if (typeof document !== "undefined") {
       const keep = sel.value;
       sel.replaceChildren(new Option(label, ""));
       for (const p of projects) sel.append(new Option(p.id, p.id));
-      sel.value = keep;
+      sel.value = projects.some((p) => p.id === keep) ? keep : "";
+      if (id === "rp" && $("tab-records").hidden === false && !sel.value) {
+        sel.value = projects[0]?.id ?? "";
+        loadRecords(true);
+      }
       if (id === "gpp") {
         if (!sel.value) sel.value = projects[0]?.id ?? "";
         if (sel.value !== keep && $("tab-graph").hidden === false)
@@ -198,17 +239,148 @@ if (typeof document !== "undefined") {
     }
   }
 
+  let projectsSeq = 0;
+  let projectsLoading = false;
+  const activeIndexActions = new Map();
   async function loadProjects() {
-    $("perror").hidden = true;
+    const seq = ++projectsSeq;
+    projectsLoading = true;
+    $("perror").textContent = "";
+    $("pstatus").textContent = "Загружаем проекты…";
     try {
       const { projects } = await getJSON("/api/projects");
-      $("prows").replaceChildren(...projects.map(buildProjectRow));
+      if (seq !== projectsSeq) return;
+      $("prows").replaceChildren(
+        ...projects.map((p) =>
+          buildProjectRow(
+            p,
+            indexProject,
+            openDelete,
+            activeIndexActions.get(p.id),
+          ),
+        ),
+      );
+      $("ptable").hidden = projects.length === 0;
+      $("pstatus").textContent = projects.length
+        ? ""
+        : "Пока нет проектов. Добавьте папку ниже.";
+      projectsLoading = false;
       fillProjectSelect(projects);
     } catch (e) {
-      $("perror").textContent = String(e);
-      $("perror").hidden = false;
+      if (seq !== projectsSeq) return;
+      projectsLoading = false;
+      $("pstatus").textContent = "";
+      $("perror").textContent = e.message;
+      if ($("tab-records").hidden === false && !$("rp").value)
+        loadRecords(true);
     }
   }
+
+  async function indexProject(project, index, remove, status) {
+    activeIndexActions.set(project, status.parentElement);
+    index.disabled = remove.disabled = true;
+    status.className = "meta";
+    status.textContent = "Запускаем индексацию…";
+    try {
+      await sendJSON("/api/reindex", "POST", { project });
+      while (true) {
+        const job = await getJSON("/api/reindex", { project });
+        if (job.error) throw new Error(job.error);
+        if (!job.running) break;
+        status.textContent = `Индексация: ${job.done} / ${job.total}`;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      status.textContent = "Индекс готов";
+      await loadProjects();
+    } catch (e) {
+      status.className = "err";
+      status.textContent = e.message;
+    } finally {
+      activeIndexActions.delete(project);
+      index.disabled = remove.disabled = false;
+    }
+  }
+
+  const addProject = $("add-project");
+  addProject.onsubmit = async (ev) => {
+    ev.preventDefault();
+    if ($("np-submit").disabled) return;
+    const error = $("np-error");
+    const status = $("np-status");
+    error.textContent = status.textContent = "";
+    const kinds = $("np-kinds").querySelectorAll('input[type="checkbox"]');
+    const data = projectFormValues({
+      id: $("np-id").value,
+      root: $("np-root").value,
+      kinds: [...kinds]
+        .filter((input) => input.checked)
+        .map((input) => input.value),
+    });
+    if (!data.kinds.length) {
+      error.textContent = "Выберите хотя бы один вид записей.";
+      kinds[0].focus();
+      return;
+    }
+    for (const field of addProject.elements) field.disabled = true;
+    try {
+      status.textContent = "Добавляем проект…";
+      const { project } = await sendJSON("/api/projects", "POST", data);
+      addProject.reset();
+      status.textContent = `Проект «${project.id}» добавлен.`;
+      await loadProjects();
+    } catch (e) {
+      status.textContent = "";
+      error.textContent =
+        e.status === 409
+          ? "Проект уже существует, сначала удалите его."
+          : e.message;
+    } finally {
+      for (const field of addProject.elements) field.disabled = false;
+      if (document.activeElement === document.body && !$("tab-projects").hidden)
+        $(error.textContent ? "np-id" : "np-root").focus();
+    }
+  };
+
+  const confirm = $("confirm");
+  const confirmDelete = $("confirm-delete");
+  const confirmCancel = $("confirm-cancel");
+  let projectToDelete;
+  function openDelete(project) {
+    projectToDelete = project;
+    $("confirm-title").textContent = `Удалить проект «${project}»?`;
+    $("confirm-error").textContent = "";
+    confirm.showModal();
+  }
+
+  confirm.oncancel = (ev) => {
+    if (confirmDelete.disabled) ev.preventDefault();
+  };
+  confirmDelete.onclick = async () => {
+    if (confirmDelete.disabled) return;
+    const project = projectToDelete;
+    const error = $("confirm-error");
+    error.textContent = "";
+    // Для «.» и «..» параметр сегмента предотвращает нормализацию URL браузером.
+    const segment =
+      project === "." || project === ".."
+        ? project + ";"
+        : encodeURIComponent(project);
+    confirmDelete.disabled = confirmCancel.disabled = true;
+    confirmDelete.textContent = "Удаляем…";
+    try {
+      await sendJSON("/api/projects/" + segment, "DELETE", {});
+      confirm.close();
+      await loadProjects();
+      if (document.activeElement === document.body && !$("tab-projects").hidden)
+        $("np-root").focus();
+    } catch (e) {
+      error.textContent = e.message;
+    } finally {
+      confirmDelete.disabled = confirmCancel.disabled = false;
+      confirmDelete.textContent = "Удалить проект";
+      if (confirm.open) confirmCancel.focus();
+    }
+  };
 
   function modelSelect(kind, providers, current) {
     const select = el("select");
@@ -350,13 +522,20 @@ if (typeof document !== "undefined") {
     const project = $("rp").value;
     const total = $("rtotal");
     total.classList.remove("err");
+    $("rtable").hidden = $("rpages").hidden = true;
     $("rprev").disabled = $("rnext").disabled = true;
     $("rrows").replaceChildren();
     if (!project) {
-      total.textContent = "Выберите проект.";
+      const error = $("perror").textContent;
+      total.classList.toggle("err", !!error);
+      if (error) total.textContent = error;
+      else if (projectsLoading) total.textContent = "Загружаем проекты…";
+      else if ($("rp").options.length > 1)
+        total.textContent = "Выберите проект.";
+      else total.textContent = "Сначала добавьте проект.";
       return;
     }
-    total.textContent = "загрузка…";
+    total.textContent = "Загружаем записи…";
     try {
       const data = await getJSON("/api/records", {
         project,
@@ -368,7 +547,11 @@ if (typeof document !== "undefined") {
       });
       if (seq !== recordsSeq) return;
       $("rrows").replaceChildren(...data.records.map(buildRecordRow));
-      total.textContent = `всего: ${data.total}`;
+      total.textContent = data.total
+        ? `Всего записей: ${data.total}`
+        : "Записей нет.";
+      $("rtable").hidden = data.records.length === 0;
+      $("rpages").hidden = records.offset === 0 && data.total <= records.limit;
       $("rprev").disabled = records.offset === 0;
       $("rnext").disabled = records.offset + records.limit >= data.total;
     } catch (e) {
@@ -382,6 +565,7 @@ if (typeof document !== "undefined") {
     ev.preventDefault();
     return loadRecords(true);
   };
+  $("rp").onchange = () => loadRecords(true);
   $("rprev").onclick = () => {
     records.offset -= records.limit;
     return loadRecords(false);
@@ -519,7 +703,7 @@ if (typeof document !== "undefined") {
     ctx.translate(width / 2, height / 2);
     ctx.scale(graphZoom, graphZoom);
     ctx.translate(graphPanX, graphPanY);
-    ctx.strokeStyle = "#64748b";
+    ctx.strokeStyle = "#8297ac";
     ctx.lineWidth = 1 / graphZoom;
     for (const { a, b, weight } of graphEdges) {
       const opacity = Math.min(0.8, 0.15 + 0.1 * Math.log2(weight + 1));
@@ -535,7 +719,7 @@ if (typeof document !== "undefined") {
     graphNodes.forEach((node, i) => {
       const active = !hovered || i === hover || hovered.neighbors.has(i);
       ctx.globalAlpha = active ? 1 : 0.2;
-      ctx.fillStyle = i === graphSelected ? "#9a3412" : "#1d4ed8";
+      ctx.fillStyle = i === graphSelected ? "#ffbd86" : "#7ce2cd";
       ctx.beginPath();
       ctx.arc(node.x, node.y, node.radius, 0, 2 * Math.PI);
       ctx.fill();
@@ -545,7 +729,7 @@ if (typeof document !== "undefined") {
         selected?.neighbors.has(i) ||
         (hovered && active)
       ) {
-        ctx.fillStyle = "#1c1c1c";
+        ctx.fillStyle = "#edf2f7";
         ctx.fillText(node.label, node.x + node.radius + 3 / graphZoom, node.y);
       }
     });
@@ -699,13 +883,18 @@ if (typeof document !== "undefined") {
 
   document.querySelectorAll("nav button").forEach((b) => {
     b.onclick = () => {
-      document
-        .querySelectorAll("nav button")
-        .forEach((x) => x.classList.toggle("on", x === b));
+      document.querySelectorAll("nav button").forEach((x) => {
+        if (x === b) x.setAttribute("aria-current", "page");
+        else x.removeAttribute("aria-current");
+      });
       for (const t of ["projects", "search", "records", "graph", "models"])
         $("tab-" + t).hidden = t !== b.dataset.tab;
       if (b.dataset.tab === "projects") loadProjects();
-      if (b.dataset.tab === "records") loadRecords(true);
+      if (b.dataset.tab === "records") {
+        const select = $("rp");
+        if (!select.value) select.value = select.options[1]?.value ?? "";
+        loadRecords(true);
+      }
       if (b.dataset.tab === "graph") loadGraphScene();
       if (b.dataset.tab === "models") loadModels();
     };
