@@ -2823,14 +2823,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     add = sub.add_parser("add", help="зарегистрировать проект (без индексации)")
-    add.add_argument("--id", default="", help="по умолчанию — имя папки проекта")
-    add.add_argument("--root", default="", help="по умолчанию — текущая папка")
+    add.add_argument(
+        "--id",
+        default="",
+        help="id проекта в реестре; по умолчанию — имя папки; повторный add с тем же id заменяет запись",
+    )
+    add.add_argument(
+        "--root", default="", help="корень проекта; по умолчанию — текущая папка"
+    )
     add.add_argument(
         "--kind",
         dest="kinds",
         action="append",
         metavar="KIND",
-        help="вид: code|text|wiki, повторяемо; по умолчанию code",
+        help="вид файлов: code, text или wiki; можно повторять; по умолчанию code",
     )
     for name, help_ in (
         ("index", "обновить индекс"),
