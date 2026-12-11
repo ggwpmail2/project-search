@@ -298,27 +298,6 @@ uv run --project "$REPO" project-search mcp
 При первом открытии **Записей** панель выбирает первый проект и показывает его
 фрагменты без поискового запроса.
 
-## Миграция
-
-Зарегистрируйте прежние папки в Project Search и постройте для них новые индексы:
-
-| Раньше                             | Тип в `project-search add` |
-| ---------------------------------- | -------------------------- |
-| `codesearch` для репозитория       | `--kind code`              |
-| `textsearch` для книги или заметок | `--kind text`              |
-| Wiki                               | `--kind wiki`              |
-
-Например, для репозитория из `codesearch` после настройки профиля `cloud`:
-
-```bash
-project-search add --id old-repo --root ~/src/repo --kind code
-project-search model old-repo --embed cloud --rerank 0
-project-search index old-repo
-project-search search "где проверяются права пользователя" --project old-repo
-```
-
-Для книги и wiki повторите команды с их путями, отдельными идентификаторами и типами из таблицы. Затем замените старый поисковый MCP-сервер в настройках клиента на `project-search` по примерам выше. Переход не удаляет `codesearch`, `textsearch` и их кэши.
-
 ## Ограничения
 
 - По умолчанию тип `code` индексирует `.php`, `.js`, `.ts`, `.vue`, `.py` и `.go`. Для книг нужны файлы `.txt` или `.md`: PDF и EPUB напрямую не индексируются.
