@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -58,23 +59,24 @@ def test_create_project_api(api, tmp_path):
     assert set(ps.load_registry()["repo"]) == {"id", "root", "code"}
 
 
-def test_create_project_defaults_to_real_root_basename(api, tmp_path):
-    root = tmp_path / "repo"
+@pytest.mark.parametrize("id_field", [{}, {"id": ""}, {"id": " \t "}])
+def test_create_project_defaults_to_real_root_basename(api, tmp_path, id_field):
+    root = tmp_path / "Мой проект"
     root.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(root, target_is_directory=True)
     status, body = api(
-        "/api/projects", "POST", {"root": str(alias), "kinds": ["code", "code", "wiki"]}
+        "/api/projects",
+        "POST",
+        {"root": str(alias), "kinds": ["code", "code", "wiki"], **id_field},
     )
     assert status == 201
     assert set(body["project"]) == {"id", "root", "code", "wiki"}
-    assert body["project"]["id"] == "repo"
+    assert body["project"]["id"] == "Мой проект"
     assert body["project"]["root"] == str(root.resolve())
 
 
-@pytest.mark.parametrize(
-    "pid", [".", "..", "", "  ", "a/b", r"a\b", "two words", "проект", None]
-)
+@pytest.mark.parametrize("pid", [".", "..", "a/b", r"a\b", None])
 def test_create_project_rejects_invalid_id_without_changing_registry(
     api, tmp_path, pid
 ):
@@ -90,12 +92,15 @@ def test_create_project_rejects_invalid_id_without_changing_registry(
     assert ps.load_registry() == before
 
 
-def test_create_project_rejects_invalid_derived_id(api, tmp_path):
-    root = tmp_path / "folder name"
-    root.mkdir()
-    status, body = api("/api/projects", "POST", {"root": str(root), "kinds": ["code"]})
-    assert status == 400
-    assert "id проекта" in body["error"]
+def test_create_and_delete_project_with_unicode_and_spaces(api, tmp_path):
+    pid = "Мой проект.v2"
+    status, body = api(
+        "/api/projects",
+        "POST",
+        {"id": f" {pid} ", "root": str(tmp_path), "kinds": ["code"]},
+    )
+    assert status == 201 and body["project"]["id"] == pid
+    assert api(f"/api/projects/{urllib.parse.quote(pid)}", "DELETE")[0] == 200
     assert ps.load_registry() == {}
 
 

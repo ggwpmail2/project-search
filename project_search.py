@@ -500,17 +500,20 @@ class ProjectConflict(RuntimeError):
     pass
 
 
-def create_project(pid: str | None, root: str, kinds: list[str]) -> dict:
+def create_project(pid: str, root: str, kinds: list[str]) -> dict:
     if not isinstance(root, str) or not os.path.isdir(root):
         raise ValueError("корень не найден или не каталог")
     if not isinstance(kinds, list) or not kinds or any(k not in KINDS for k in kinds):
         raise ValueError(f"выберите виды из: {', '.join(KINDS)}")
+    if not isinstance(pid, str):
+        raise ValueError("id проекта должен быть строкой")
     root = os.path.realpath(root)
-    pid = os.path.basename(root) if pid is None else pid.strip()
-    if pid in {".", ".."} or not re.fullmatch(r"[A-Za-z0-9._-]+", pid):
+    pid = pid.strip() or os.path.basename(root)
+    if not pid:
+        raise ValueError("нужен id проекта")
+    if pid in {".", ".."} or "/" in pid or "\\" in pid:
         raise ValueError(
-            "Укажите непустой id проекта: допустимы A–Z, a–z, 0–9, «.», «_» и «-»; "
-            "id «.» и «..» недопустимы"
+            "В id проекта недопустимы «.» и «..» целиком, а также «/» и «\\»"
         )
     with _registry_lock():
         reg = load_registry()
@@ -2406,10 +2409,9 @@ class _ApiHandler(BaseHTTPRequestHandler):
 
     def _create_project(self, body: dict) -> None:
         try:
-            pid = body.get("id")
-            if "id" in body and not isinstance(pid, str):
-                raise ValueError("id проекта должен быть строкой")
-            cfg = create_project(pid, body.get("root"), body.get("kinds"))
+            cfg = create_project(
+                body.get("id", ""), body.get("root"), body.get("kinds")
+            )
         except ValueError as e:
             self._json({"error": str(e)}, 400)
         except ProjectConflict as e:
