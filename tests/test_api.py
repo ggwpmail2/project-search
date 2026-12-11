@@ -759,6 +759,27 @@ def test_panel_graph_physics_and_pick():
     assert got["nb"] == [1]
 
 
+def test_graph_step_alpha_stops_motion():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node не установлен")
+    panel = str(Path(__file__).resolve().parents[1] / "panel.js")
+    code = (
+        f"const m = require({json.dumps(panel)});"
+        "const n=[{id:'a',x:0,y:0,vx:5,vy:0},{id:'b',x:10,y:0,vx:0,vy:0}];"
+        "const l=m.graphLinks(n,[{source:'a',target:'b',weight:1}]);"
+        "m.graphStep(n,l,{alpha:0});"
+        "const a=n.map(p=>[p.x,p.y,p.vx,p.vy]);"
+        "m.graphStep(n,l,{alpha:1,repel:100,spring:0,center:0,damping:1});"
+        "console.log(JSON.stringify({stopped:a,moved:n[0].x!==0}));"
+    )
+    out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    got = json.loads(out.stdout)
+    assert got["stopped"] == [[0, 0, 0, 0], [10, 0, 0, 0]]
+    assert got["moved"] is True
+
+
 def test_panel_provider_row_and_transfer_text():
     node = shutil.which("node")
     if node is None:

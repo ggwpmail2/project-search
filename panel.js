@@ -106,6 +106,7 @@ function graphLinks(nodes, edges) {
 
 function graphStep(nodes, links, opts = {}) {
   const {
+    alpha = 1,
     repel = 8000,
     spring = 0.02,
     rest = 60,
@@ -113,6 +114,10 @@ function graphStep(nodes, links, opts = {}) {
     damping = 0.9,
     maxSpeed = 20,
   } = opts;
+  if (alpha === 0) {
+    for (const node of nodes) node.vx = node.vy = 0;
+    return nodes;
+  }
   for (let i = 0; i < nodes.length; i++) {
     const a = nodes[i];
     for (let j = i + 1; j < nodes.length; j++) {
@@ -121,7 +126,7 @@ function graphStep(nodes, links, opts = {}) {
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const d2 = dx * dx + dy * dy + 1;
-      const force = repel / (d2 * Math.sqrt(d2));
+      const force = (repel * alpha) / (d2 * Math.sqrt(d2));
       if (!a.fixed) {
         a.vx -= dx * force;
         a.vy -= dy * force;
@@ -139,7 +144,7 @@ function graphStep(nodes, links, opts = {}) {
     const dx = b.x - a.x;
     const dy = b.y - a.y;
     const distance = Math.hypot(dx, dy) || 1;
-    const force = ((distance - rest) * spring) / distance;
+    const force = ((distance - rest) * spring * alpha) / distance;
     if (!a.fixed) {
       a.vx += dx * force;
       a.vy += dy * force;
@@ -151,15 +156,15 @@ function graphStep(nodes, links, opts = {}) {
   }
   for (const node of nodes) {
     if (node.fixed) continue;
-    node.vx = (node.vx - node.x * center) * damping;
-    node.vy = (node.vy - node.y * center) * damping;
+    node.vx = (node.vx - node.x * center * alpha) * damping;
+    node.vy = (node.vy - node.y * center * alpha) * damping;
     const speed = Math.hypot(node.vx, node.vy);
     if (speed > maxSpeed) {
       node.vx *= maxSpeed / speed;
       node.vy *= maxSpeed / speed;
     }
-    node.x += node.vx;
-    node.y += node.vy;
+    node.x += node.vx * alpha;
+    node.y += node.vy * alpha;
   }
   return nodes;
 }
@@ -581,6 +586,7 @@ if (typeof document !== "undefined") {
   const graphCanvas = $("gcanvas");
   let graphSeq = 0;
   let graphFrame = null;
+  let graphAlpha = 1;
   let graphNodes = [];
   let graphEdges = [];
   let graphSelected = -1;
@@ -602,6 +608,7 @@ if (typeof document !== "undefined") {
           `Соседи: ${[...node.neighbors].map((j) => graphNodes[j].label).join(", ") || "—"}`,
         ].join("\n")
       : "";
+    scheduleGraphFrame();
   }
 
   async function loadGraphScene() {
@@ -614,7 +621,6 @@ if (typeof document !== "undefined") {
     graphPanX = graphPanY = 0;
     graphZoom = 1;
     selectGraphNode(-1);
-    scheduleGraphFrame();
     status.textContent = project ? "загрузка…" : "Выберите проект.";
     if (!project) return;
     try {
@@ -652,7 +658,7 @@ if (typeof document !== "undefined") {
       status.textContent = graphEdges.length
         ? `узлов: ${nodes.length}, связей: ${graphEdges.length}`
         : "Связей не найдено";
-      scheduleGraphFrame();
+      reheatGraph();
     } catch (e) {
       if (seq === graphSeq)
         status.textContent = "Ошибка /api/graph: " + e.message;
@@ -683,6 +689,11 @@ if (typeof document !== "undefined") {
     if (graphFrame === null) graphFrame = requestAnimationFrame(drawGraph);
   }
 
+  function reheatGraph() {
+    graphAlpha = 1;
+    scheduleGraphFrame();
+  }
+
   function drawGraph() {
     graphFrame = null;
     if ($("tab-graph").hidden) return;
@@ -699,7 +710,14 @@ if (typeof document !== "undefined") {
     ctx.clearRect(0, 0, width, height);
     if (!graphNodes.length) return;
 
-    graphStep(graphNodes, graphEdges);
+    if (graphAlpha > 0) {
+      graphStep(graphNodes, graphEdges, { alpha: graphAlpha });
+      graphAlpha *= 0.985;
+      if (graphAlpha < 0.02) {
+        graphAlpha = 0;
+        graphStep(graphNodes, graphEdges, { alpha: 0 });
+      }
+    }
     const hover = graphPointer ? graphNodeAt(graphPoint(graphPointer)) : -1;
     const hovered = graphNodes[hover];
     const selected = graphNodes[graphSelected];
@@ -737,7 +755,7 @@ if (typeof document !== "undefined") {
       }
     });
     ctx.globalAlpha = 1;
-    scheduleGraphFrame();
+    if (graphAlpha > 0) scheduleGraphFrame();
   }
 
   graphCanvas.onpointerdown = (ev) => {
@@ -762,6 +780,7 @@ if (typeof document !== "undefined") {
   function moveGraphPointer(ev) {
     if (graphDrag && ev.pointerId !== graphDrag.id) return;
     graphPointer = ev;
+    scheduleGraphFrame();
     if (!graphDrag) return;
     const at = graphPoint(ev);
     const { start, node } = graphDrag;
@@ -771,6 +790,7 @@ if (typeof document !== "undefined") {
     if (node) {
       node.x = graphDrag.x + at.x - start.x;
       node.y = graphDrag.y + at.y - start.y;
+      reheatGraph();
     } else {
       graphPanX += at.x - start.x;
       graphPanY += at.y - start.y;
@@ -785,8 +805,11 @@ if (typeof document !== "undefined") {
     }
     if (ev.type !== "pointerup" || ev.pointerType === "touch")
       graphPointer = null;
-    if (graphDrag.node) graphDrag.node.fixed = false;
+    const { node, moved } = graphDrag;
+    if (node) node.fixed = false;
     graphDrag = null;
+    if (node && moved) reheatGraph();
+    else scheduleGraphFrame();
   }
 
   graphCanvas.onpointermove = moveGraphPointer;
@@ -796,6 +819,7 @@ if (typeof document !== "undefined") {
       finishGraphDrag;
   graphCanvas.onpointerleave = () => {
     graphPointer = null;
+    scheduleGraphFrame();
   };
   graphCanvas.onwheel = (ev) => {
     if (!graphNodes.length || graphDrag) return;
@@ -812,6 +836,7 @@ if (typeof document !== "undefined") {
     graphPanX += after.x - at.x;
     graphPanY += after.y - at.y;
     graphPointer = ev;
+    scheduleGraphFrame();
   };
   graphCanvas.onkeydown = (ev) => {
     if (!graphNodes.length) return;
@@ -827,6 +852,8 @@ if (typeof document !== "undefined") {
     }
   };
 
+  if (typeof window !== "undefined")
+    window.addEventListener("resize", scheduleGraphFrame);
   $("gpp").onchange = $("gtype").onchange = loadGraphScene;
   $("gopen").onclick = () => {
     const node = graphNodes[graphSelected];
