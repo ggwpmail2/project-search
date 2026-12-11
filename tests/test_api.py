@@ -701,7 +701,7 @@ def test_panel_project_form_and_record_autoload():
         f"const m = require({json.dumps(panel)});"
         "globalThis.document = { createElement: (tag) => ({ tag, children: [],"
         " textContent: '', appendChild(c){this.children.push(c);} }) };"
-        "const v = m.projectFormValues({id:'', root:'/tmp/x', kinds:['code','wiki']});"
+        "const v = m.projectFormValues({root:' /tmp/x ', kinds:['code','wiki']});"
         "console.log(JSON.stringify(v));"
     )
     out = subprocess.run([node, "-e", code], capture_output=True, text=True, timeout=30)

@@ -468,6 +468,15 @@ def default_config(pid: str, root: str, kinds: list[str]) -> dict:
     return cfg
 
 
+def validate_project_id(pid: str) -> None:
+    if not pid:
+        raise ValueError("нужен id проекта")
+    if pid in {".", ".."} or "/" in pid or "\\" in pid:
+        raise ValueError(
+            "В id проекта недопустимы «.» и «..» целиком, а также «/» и «\\»"
+        )
+
+
 def add_project(
     pid: str, root: str, kinds: list[str], config: dict | None = None
 ) -> dict:
@@ -476,7 +485,11 @@ def add_project(
         raise SystemExit(
             f"Неизвестные виды: {', '.join(unknown)}. Допустимы: {', '.join(KINDS)}"
         )
-    pid = pid or os.path.basename(os.path.realpath(root))
+    pid = (pid or "").strip() or os.path.basename(os.path.realpath(root))
+    try:
+        validate_project_id(pid)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from e
     cfg = (
         config
         if config is not None
@@ -509,12 +522,7 @@ def create_project(pid: str, root: str, kinds: list[str]) -> dict:
         raise ValueError("id проекта должен быть строкой")
     root = os.path.realpath(root)
     pid = pid.strip() or os.path.basename(root)
-    if not pid:
-        raise ValueError("нужен id проекта")
-    if pid in {".", ".."} or "/" in pid or "\\" in pid:
-        raise ValueError(
-            "В id проекта недопустимы «.» и «..» целиком, а также «/» и «\\»"
-        )
+    validate_project_id(pid)
     with _registry_lock():
         reg = load_registry()
         if pid in reg:

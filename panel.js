@@ -49,7 +49,8 @@ function buildProjectRow(p, onIndex, onDelete, activeActions) {
 }
 
 function projectFormValues({ id, root, kinds }) {
-  id = id.trim();
+  id = (id ?? "").trim();
+  root = root.trim();
   return id ? { id, root, kinds } : { root, kinds };
 }
 
@@ -366,17 +367,14 @@ if (typeof document !== "undefined") {
     const error = $("confirm-error");
     error.textContent = "";
     if (project === "." || project === "..") {
-      error.textContent = "Проект с ID «.» или «..» нужно удалить через API.";
+      error.textContent =
+        "Проект с ID «.» или «..» удалите через API с curl --path-as-is (Content-Type: application/json) или из registry.json.";
       return;
     }
     confirmDelete.disabled = confirmCancel.disabled = true;
     confirmDelete.textContent = "Удаляем…";
     try {
-      await sendJSON(
-        "/api/projects/" + encodeURIComponent(project),
-        "DELETE",
-        {},
-      );
+      await sendJSON("/api/projects/" + encodeURIComponent(project), "DELETE");
       confirm.close();
       await loadProjects();
       if (document.activeElement === document.body && !$("tab-projects").hidden)

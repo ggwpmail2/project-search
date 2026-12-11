@@ -20,6 +20,17 @@ def test_add_and_search_cli(tmp_path, monkeypatch, capsys):
     assert "p" in ps.load_registry()
 
 
+def test_add_rejects_dotdot_id(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PROJECT_SEARCH_HOME", str(tmp_path / "home"))
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    assert ps.main(["add", "--id", "..", "--root", str(root)]) == 1
+    assert ps.load_registry() == {}
+    err = capsys.readouterr().err
+    assert "id проекта" in err and "Traceback" not in err
+
+
 def test_mcp_command_dispatch(monkeypatch):
     import mcp_server
 
