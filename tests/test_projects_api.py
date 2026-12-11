@@ -72,6 +72,33 @@ def test_create_project_defaults_to_real_root_basename(api, tmp_path):
     assert body["project"]["root"] == str(root.resolve())
 
 
+@pytest.mark.parametrize(
+    "pid", [".", "..", "", "  ", "a/b", r"a\b", "two words", "проект", None]
+)
+def test_create_project_rejects_invalid_id_without_changing_registry(
+    api, tmp_path, pid
+):
+    ps.add_project("existing", str(tmp_path), ["code"])
+    before = ps.load_registry()
+
+    status, body = api(
+        "/api/projects", "POST", {"id": pid, "root": str(tmp_path), "kinds": ["code"]}
+    )
+
+    assert status == 400
+    assert "id проекта" in body["error"]
+    assert ps.load_registry() == before
+
+
+def test_create_project_rejects_invalid_derived_id(api, tmp_path):
+    root = tmp_path / "folder name"
+    root.mkdir()
+    status, body = api("/api/projects", "POST", {"root": str(root), "kinds": ["code"]})
+    assert status == 400
+    assert "id проекта" in body["error"]
+    assert ps.load_registry() == {}
+
+
 def test_create_project_validation(api, tmp_path):
     assert (
         api(

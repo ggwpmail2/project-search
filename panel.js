@@ -360,15 +360,18 @@ if (typeof document !== "undefined") {
     const project = projectToDelete;
     const error = $("confirm-error");
     error.textContent = "";
-    // Для «.» и «..» параметр сегмента предотвращает нормализацию URL браузером.
-    const segment =
-      project === "." || project === ".."
-        ? project + ";"
-        : encodeURIComponent(project);
+    if (project === "." || project === "..") {
+      error.textContent = "Проект с ID «.» или «..» нужно удалить через API.";
+      return;
+    }
     confirmDelete.disabled = confirmCancel.disabled = true;
     confirmDelete.textContent = "Удаляем…";
     try {
-      await sendJSON("/api/projects/" + segment, "DELETE", {});
+      await sendJSON(
+        "/api/projects/" + encodeURIComponent(project),
+        "DELETE",
+        {},
+      );
       confirm.close();
       await loadProjects();
       if (document.activeElement === document.body && !$("tab-projects").hidden)
